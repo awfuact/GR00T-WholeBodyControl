@@ -19,6 +19,7 @@ from gear_sonic.envs.manager_env.mdp.commands import (
     TrackingCommand,
     _get_body_indexes,
 )
+from gear_sonic.trl.utils import torch_transform
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -30,6 +31,8 @@ class RewardsCfg:
 
     tracking_anchor_pos = None
     tracking_anchor_ori = None
+    tracking_anchor_pos_xy = None
+    tracking_anchor_yaw = None
     tracking_relative_body_pos = None
     tracking_relative_body_ori = None
     tracking_relative_body_ori_weighted = None
@@ -78,6 +81,29 @@ def tracking_anchor_pos_error(
     return torch.exp(-sq_dist / (std * std))
 
 
+def tracking_anchor_pos_xy_error(
+    env: ManagerBasedRLEnv, command_name: str, std: float
+) -> torch.Tensor:
+    """Compute horizontal anchor position tracking reward using a Gaussian kernel.
+
+    This separates XY trajectory tracking from root height tracking so Plan A can
+    strengthen global translation without making low-pose/root-height behavior
+    overly strict.
+
+    Args:
+        env: The environment.
+        command_name: Name of the tracking command term.
+        std: Standard deviation for the Gaussian kernel in meters.
+
+    Returns:
+        Reward tensor of shape (num_envs,) in [0, 1].
+    """
+    command: TrackingCommand = env.command_manager.get_term(command_name)
+    diff_xy = command.anchor_pos_w[:, :2] - command.robot_anchor_pos_w[:, :2]
+    sq_dist_xy = (diff_xy * diff_xy).sum(dim=-1)
+    return torch.exp(-sq_dist_xy / (std * std))
+
+
 def tracking_anchor_ori_error(
     env: ManagerBasedRLEnv, command_name: str, std: float
 ) -> torch.Tensor:
@@ -96,6 +122,30 @@ def tracking_anchor_ori_error(
     command: TrackingCommand = env.command_manager.get_term(command_name)
     angular_err = quat_error_magnitude(command.anchor_quat_w, command.robot_anchor_quat_w)
     return torch.exp(-angular_err.square() / (std * std))
+
+
+def tracking_anchor_yaw_error(
+    env: ManagerBasedRLEnv, command_name: str, std: float
+) -> torch.Tensor:
+    """Compute yaw-only anchor orientation tracking reward using a Gaussian kernel.
+
+    Full root orientation still matters for posture, but global transform errors
+    are usually dominated by horizontal translation and heading. This term keeps
+    yaw visible to reward tuning without tightening roll/pitch at the same time.
+
+    Args:
+        env: The environment.
+        command_name: Name of the tracking command term.
+        std: Standard deviation for the Gaussian kernel in radians.
+
+    Returns:
+        Reward tensor of shape (num_envs,) in [0, 1].
+    """
+    command: TrackingCommand = env.command_manager.get_term(command_name)
+    ref_heading_quat = torch_transform.get_heading_q(command.anchor_quat_w)
+    robot_heading_quat = torch_transform.get_heading_q(command.robot_anchor_quat_w)
+    yaw_err = quat_error_magnitude(ref_heading_quat, robot_heading_quat)
+    return torch.exp(-yaw_err.square() / (std * std))
 
 
 def upright_penalty(

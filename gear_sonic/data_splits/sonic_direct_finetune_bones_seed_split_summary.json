@@ -1,0 +1,27 @@
+{
+  "output_data_root": "data/sonic_direct_finetune_splits",
+  "project_root": "/mnt/nfs_project_a/hongjie/humanoid/GR00T-WholeBodyControl",
+  "reserve_count": 103822,
+  "robot_motion_count": 129785,
+  "robot_motion_dir": "data/motion_lib_bones_seed/robot_filtered",
+  "robot_without_smpl_count": 7,
+  "smpl_motion_count": 131454,
+  "smpl_motion_dir": "data/smpl_filtered",
+  "smpl_without_robot_count": 1676,
+  "split_algorithm": "sort by sha256('<split_seed>:<motion_key>'); train is first 10%, test is next 10%",
+  "split_fraction": 0.1,
+  "split_seed": "sonic_direct_finetune_bones_seed_v1_20260708",
+  "split_universe_count": 129778,
+  "test_10pct": {
+    "key_file": "gear_sonic/data_splits/sonic_direct_finetune_bones_seed_test_10pct_keys.txt",
+    "motion_file": "data/sonic_direct_finetune_splits/test_10pct/robot_filtered",
+    "smpl_motion_file": "data/sonic_direct_finetune_splits/test_10pct/smpl_filtered"
+  },
+  "test_10pct_count": 12978,
+  "train_debug_10pct": {
+    "key_file": "gear_sonic/data_splits/sonic_direct_finetune_bones_seed_train_debug_10pct_keys.txt",
+    "motion_file": "data/sonic_direct_finetune_splits/train_debug_10pct/robot_filtered",
+    "smpl_motion_file": "data/sonic_direct_finetune_splits/train_debug_10pct/smpl_filtered"
+  },
+  "train_debug_10pct_count": 12978
+}

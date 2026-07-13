@@ -1,0 +1,15 @@
+# @package _global_
+# Plan B: keep the deployable actor unchanged and append privileged global/root
+# trajectory information only to the critic.
+
+defaults:
+  - /exp/manager/universal_token/all_modes/sonic_release_plan_a_global
+  - override /manager_env/observations/critic: privileged_mf_hist_plan_b_global
+  - _self_
+
+exp_var: plan_b_critic_global_train_debug_10pct
+
+algo:
+  config:
+    expand_critic_input_from_checkpoint: true
+    strict_policy_checkpoint_loading: true

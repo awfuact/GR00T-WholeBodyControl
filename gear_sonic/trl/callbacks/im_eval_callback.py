@@ -10,6 +10,9 @@ from tqdm import tqdm
 from transformers import TrainerCallback
 import wandb
 
+from isaaclab.utils.math import quat_error_magnitude
+from gear_sonic.trl.utils import torch_transform
+
 
 def create_html_table(metrics_dict):
     """
@@ -289,6 +292,9 @@ class ImEvalCallback(TrainerCallback):
         self.pred_rot, self.pred_rot_all = [], []
         self.sampled_motion_idx = []
         self.time_eval_start = time.time()
+        self.root_xy_error, self.root_xy_error_all = [], []
+        self.root_z_error, self.root_z_error_all = [], []
+        self.root_yaw_error, self.root_yaw_error_all = [], []
 
         # Object tracking metrics
         self._has_object = (
@@ -300,6 +306,33 @@ class ImEvalCallback(TrainerCallback):
         )
         self.obj_pos_error, self.obj_pos_error_all = [], []
         self.obj_ori_error, self.obj_ori_error_all = [], []
+
+    def _collect_root_tracking_errors(self):
+        """Collect per-step root translation and heading errors."""
+        try:
+            motion_cmd = self.env.motion_command
+            ref_anchor_pos_w = motion_cmd.anchor_pos_w  # (num_envs, 3) float32 cuda
+            robot_anchor_pos_w = motion_cmd.robot_anchor_pos_w  # (num_envs, 3) float32 cuda
+            anchor_pos_error_w = ref_anchor_pos_w - robot_anchor_pos_w
+
+            root_xy_error = anchor_pos_error_w[:, :2].norm(dim=-1)  # (num_envs,) float32 cuda
+            root_z_error = anchor_pos_error_w[:, 2].abs()  # (num_envs,) float32 cuda
+
+            ref_heading_quat = torch_transform.get_heading_q(
+                motion_cmd.anchor_quat_w
+            )  # (num_envs, 4) float32 cuda
+            robot_heading_quat = torch_transform.get_heading_q(
+                motion_cmd.robot_anchor_quat_w
+            )  # (num_envs, 4) float32 cuda
+            root_yaw_error = quat_error_magnitude(
+                ref_heading_quat, robot_heading_quat
+            )  # (num_envs,) float32 cuda
+
+            self.root_xy_error.append(root_xy_error.detach().cpu())
+            self.root_z_error.append(root_z_error.detach().cpu())
+            self.root_yaw_error.append(root_yaw_error.detach().cpu())
+        except AttributeError:
+            pass
 
     def _collect_object_tracking_errors(self):
         """Collect per-step object position and orientation errors (ref vs simulated)."""
@@ -352,6 +385,8 @@ class ImEvalCallback(TrainerCallback):
             self.gt_pos.append(gt_pos.cpu().numpy())
             self.pred_pos.append(pred_pos.cpu().numpy())
             self.mpjpe.append(mpjpe.cpu())
+
+        self._collect_root_tracking_errors()
 
         # Collect object tracking errors if object exists in scene
         if self._has_object:
@@ -478,6 +513,26 @@ class ImEvalCallback(TrainerCallback):
             self.gt_pos_all += all_body_pos_gt
             # self.pred_rot_all += all_body_rot_pred
             # self.gt_rot_all += all_body_rot_gt
+
+            if len(self.root_xy_error) > 0:
+                all_root_xy_error = torch.stack(self.root_xy_error)  # (T, num_envs) float32 cpu
+                all_root_z_error = torch.stack(self.root_z_error)  # (T, num_envs) float32 cpu
+                all_root_yaw_error = torch.stack(
+                    self.root_yaw_error
+                )  # (T, num_envs) float32 cpu
+                motion_num_steps = self.env._motion_lib.get_motion_num_steps(self.env.motion_ids)
+                self.root_xy_error_all += [
+                    all_root_xy_error[: (i - 1), idx].numpy()
+                    for idx, i in enumerate(motion_num_steps)
+                ]
+                self.root_z_error_all += [
+                    all_root_z_error[: (i - 1), idx].numpy()
+                    for idx, i in enumerate(motion_num_steps)
+                ]
+                self.root_yaw_error_all += [
+                    all_root_yaw_error[: (i - 1), idx].numpy()
+                    for idx, i in enumerate(motion_num_steps)
+                ]
 
             # Aggregate object tracking errors for this batch
             if self._has_object and len(self.obj_pos_error) > 0:
@@ -621,6 +676,14 @@ class ImEvalCallback(TrainerCallback):
                 metrics_all.update(metrics_vr_3points)
                 metrics_all.update(metrics_other_upper_bodies)
                 metrics_all.update(metrics_foot)
+                if len(self.root_xy_error_all) > 0:
+                    metrics_all.update(
+                        {
+                            "root_xy_error_m": self.root_xy_error_all,
+                            "root_z_error_m": self.root_z_error_all,
+                            "root_yaw_error_rad": self.root_yaw_error_all,
+                        }
+                    )
 
                 metrics_all_sum = {
                     k: torch.tensor(
@@ -832,6 +895,12 @@ class ImEvalCallback(TrainerCallback):
                         self.pred_pos_all,
                         self.pred_rot,
                         self.pred_rot_all,
+                        self.root_xy_error,
+                        self.root_xy_error_all,
+                        self.root_z_error,
+                        self.root_z_error_all,
+                        self.root_yaw_error,
+                        self.root_yaw_error_all,
                         self.sampled_motion_idx,
                         self.obj_pos_error,
                         self.obj_pos_error_all,
@@ -859,9 +928,15 @@ class ImEvalCallback(TrainerCallback):
                 self.mpjpe,
                 self.gt_pos,
                 self.pred_pos,
+                self.root_xy_error,
+                self.root_z_error,
+                self.root_yaw_error,
                 self.obj_pos_error,
                 self.obj_ori_error,
             ) = (
+                [],
+                [],
+                [],
                 [],
                 [],
                 [],

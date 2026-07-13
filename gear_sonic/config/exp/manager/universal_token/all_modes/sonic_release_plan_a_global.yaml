@@ -1,0 +1,18 @@
+# @package _global_
+# Plan A: SONIC release architecture with stronger explicit global root rewards.
+# This keeps actor/critic inputs unchanged, so the release checkpoint loads without
+# checkpoint surgery.
+
+defaults:
+  - /exp/manager/universal_token/all_modes/sonic_release
+  - override /manager_env/rewards: tracking/base_5point_local_feet_acc_plan_a_global
+  - _self_
+
+exp_var: plan_a_global_train_debug_10pct
+
+manager_env:
+  commands:
+    motion:
+      motion_lib_cfg:
+        motion_file: data/sonic_direct_finetune_splits/train_debug_10pct/robot_filtered
+        smpl_motion_file: data/sonic_direct_finetune_splits/train_debug_10pct/smpl_filtered

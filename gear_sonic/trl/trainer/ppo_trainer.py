@@ -2165,6 +2165,84 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         for param_group in optimizer.param_groups:
             param_group["lr"] = self.args.learning_rate
 
+    def _load_value_state_dict(
+        self,
+        value_model: nn.Module,
+        checkpoint_state_dict: dict[str, torch.Tensor],
+        resume: bool,
+    ) -> None:
+        """Load critic weights, optionally expanding only its observation input.
+
+        Plan B appends critic observations while preserving the release feature
+        order. The old first-layer columns are copied exactly and every new
+        column is initialized to zero, so the initial value function is
+        unchanged. Running-stat mean/variance use their module defaults for the
+        appended dimensions (zero mean and unit variance).
+        """
+        expand_critic_input = self.config.get("expand_critic_input_from_checkpoint", False)
+        if not expand_critic_input:
+            value_model.load_state_dict(checkpoint_state_dict)
+            return
+
+        current_state_dict = value_model.state_dict()
+        first_layer_key = "critic_module.module.0.weight"
+        checkpoint_weight = checkpoint_state_dict[first_layer_key]
+        current_weight = current_state_dict[first_layer_key]
+
+        if checkpoint_weight.shape == current_weight.shape:
+            value_model.load_state_dict(checkpoint_state_dict)
+            return
+
+        if resume:
+            raise ValueError(
+                "Cannot resume optimizer/trainer state while expanding the critic input. "
+                "Use resume=false when initializing Plan B from a smaller critic checkpoint."
+            )
+        if (
+            checkpoint_weight.ndim != 2
+            or current_weight.ndim != 2
+            or checkpoint_weight.shape[0] != current_weight.shape[0]
+            or checkpoint_weight.shape[1] >= current_weight.shape[1]
+        ):
+            raise ValueError(
+                "Unsupported critic first-layer expansion: "
+                f"checkpoint={tuple(checkpoint_weight.shape)}, "
+                f"current={tuple(current_weight.shape)}"
+            )
+
+        old_input_dim = checkpoint_weight.shape[1]
+        new_input_dim = current_weight.shape[1]
+        expanded_state_dict = dict(checkpoint_state_dict)
+
+        expanded_weight = torch.zeros_like(current_weight)  # (H, D_new) float32, model device
+        expanded_weight[:, :old_input_dim].copy_(checkpoint_weight)
+        expanded_state_dict[first_layer_key] = expanded_weight
+
+        for statistics_key in (
+            "running_mean_std.running_mean",
+            "running_mean_std.running_var",
+        ):
+            checkpoint_statistics = checkpoint_state_dict[statistics_key]
+            current_statistics = current_state_dict[statistics_key]
+            if checkpoint_statistics.shape != (old_input_dim,) or current_statistics.shape != (
+                new_input_dim,
+            ):
+                raise ValueError(
+                    f"Unsupported critic statistics expansion for {statistics_key}: "
+                    f"checkpoint={tuple(checkpoint_statistics.shape)}, "
+                    f"current={tuple(current_statistics.shape)}"
+                )
+            expanded_statistics = current_statistics.clone()  # (D_new,) float32, model device
+            expanded_statistics[:old_input_dim].copy_(checkpoint_statistics)
+            expanded_state_dict[statistics_key] = expanded_statistics
+
+        value_model.load_state_dict(expanded_state_dict, strict=True)
+        print(  # noqa: T201
+            "Expanded critic checkpoint input "
+            f"from {old_input_dim} to {new_input_dim}: copied old columns, "
+            f"zero-initialized {new_input_dim - old_input_dim} new columns."
+        )
+
     def load_checkpoint(self, checkpoint_path, resume=False):  # noqa: D417
         """Load a checkpoint to restore model weights and optionally full training state.
 
@@ -2186,9 +2264,16 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         if "actor_model_state_dict" in checkpoint:
             model.policy.load_state_dict(checkpoint["actor_model_state_dict"])
         elif "policy_state_dict" in checkpoint:
-            model.policy.load_state_dict(checkpoint["policy_state_dict"], strict=False)
+            model.policy.load_state_dict(
+                checkpoint["policy_state_dict"],
+                strict=self.config.get("strict_policy_checkpoint_loading", False),
+            )
         if "value_state_dict" in checkpoint and model.value_model is not None:
-            model.value_model.load_state_dict(checkpoint["value_state_dict"])
+            self._load_value_state_dict(
+                model.value_model,
+                checkpoint["value_state_dict"],
+                resume=resume,
+            )
 
         if resume:
             # Load optimizer state

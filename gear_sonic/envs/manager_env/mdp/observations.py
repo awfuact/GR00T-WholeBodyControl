@@ -339,6 +339,12 @@ class PrivilegedCfg(ObsGroup):
     # Staged training
     task_stage = None
 
+    # Plan B critic-only global state. Keep these after all release critic terms.
+    robot_anchor_pos_env = None
+    motion_anchor_pos_env = None
+    robot_anchor_ori_w = None
+    motion_anchor_ori_w = None
+
     # g1 token obs
     ref_root_pos_future_b = None
     ref_root_ori_future_b = None
@@ -749,6 +755,38 @@ def command_num_frames(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
     return torch.full(
         (command.num_envs, 1), float(command.num_future_frames), device=command.device
     )
+
+
+def robot_anchor_pos_env(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
+    """Get robot anchor position relative to its environment origin.
+
+    Removing the IsaacLab environment-grid offset preserves the motion's global
+    trajectory while preventing the critic from identifying an environment by
+    its placement in the vectorized scene.
+
+    Returns:
+        torch.Tensor: Environment-relative robot root position with shape
+            (num_envs, 3), float32, on the simulation device.
+    """
+    command: commands.TrackingCommand = env.command_manager.get_term(command_name)
+    robot_anchor_pos_env = (
+        command.robot_anchor_pos_w - env.scene.env_origins
+    )  # (num_envs, 3) float32, simulation device
+    return robot_anchor_pos_env
+
+
+def motion_anchor_pos_env(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
+    """Get reference anchor position relative to its environment origin.
+
+    Returns:
+        torch.Tensor: Environment-relative reference root position with shape
+            (num_envs, 3), float32, on the simulation device.
+    """
+    command: commands.TrackingCommand = env.command_manager.get_term(command_name)
+    motion_anchor_pos_env = (
+        command.anchor_pos_w - env.scene.env_origins
+    )  # (num_envs, 3) float32, simulation device
+    return motion_anchor_pos_env
 
 
 def robot_anchor_ori_w(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:

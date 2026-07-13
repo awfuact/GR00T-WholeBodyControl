@@ -1,0 +1,6 @@
+ref_root_ori_future_b:
+  _target_: isaaclab.managers.ObservationTermCfg
+  func: gear_sonic.envs.manager_env.mdp:ref_root_ori_future_b
+  params:
+    command_name: "motion"
+    flatten: true
