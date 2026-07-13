@@ -394,6 +394,11 @@ class UniversalTokenModule(nn.Module):
             self.decoder_input_features[decoder_name] = input_features
             self.decoder_output_features[decoder_name] = output_features
 
+            if decoder_config.get("freeze", False):
+                for param in decoder.parameters():
+                    param.requires_grad = False
+                logger.info(f"Froze decoder: {decoder_name}")
+
             logger.info(
                 f"Initialized {decoder_name} decoder with input features: {input_features} and output features: {output_features}"  # noqa: E501
             )

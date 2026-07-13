@@ -2243,6 +2243,65 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
             f"zero-initialized {new_input_dim - old_input_dim} new columns."
         )
 
+    def _load_policy_state_dict(
+        self,
+        policy_model: nn.Module,
+        checkpoint_state_dict: dict[str, torch.Tensor],
+        resume: bool,
+    ) -> None:
+        """Load actor weights, optionally expanding the G1 dynamics input.
+
+        Plan C appends relative root-error features to ``actor_obs`` while
+        preserving all release dimensions and their order. Copying the old
+        first-layer columns and zero-initializing the appended columns makes
+        the initial action function exactly match the source checkpoint.
+        """
+        expand_actor_input = self.config.get("expand_actor_input_from_checkpoint", False)
+        strict = self.config.get("strict_policy_checkpoint_loading", False)
+        if not expand_actor_input:
+            policy_model.load_state_dict(checkpoint_state_dict, strict=strict)
+            return
+
+        current_state_dict = policy_model.state_dict()
+        first_layer_key = "actor_module.decoders.g1_dyn.module.0.weight"
+        checkpoint_weight = checkpoint_state_dict[first_layer_key]
+        current_weight = current_state_dict[first_layer_key]
+
+        if checkpoint_weight.shape == current_weight.shape:
+            policy_model.load_state_dict(checkpoint_state_dict, strict=True)
+            return
+
+        if resume:
+            raise ValueError(
+                "Cannot resume optimizer/trainer state while expanding the actor input. "
+                "Use resume=false when initializing Plan C from a smaller actor checkpoint."
+            )
+        if (
+            checkpoint_weight.ndim != 2
+            or current_weight.ndim != 2
+            or checkpoint_weight.shape[0] != current_weight.shape[0]
+            or checkpoint_weight.shape[1] >= current_weight.shape[1]
+        ):
+            raise ValueError(
+                "Unsupported actor first-layer expansion: "
+                f"checkpoint={tuple(checkpoint_weight.shape)}, "
+                f"current={tuple(current_weight.shape)}"
+            )
+
+        old_input_dim = checkpoint_weight.shape[1]
+        new_input_dim = current_weight.shape[1]
+        expanded_state_dict = dict(checkpoint_state_dict)
+        expanded_weight = torch.zeros_like(current_weight)  # (H, D_new) float32, model device
+        expanded_weight[:, :old_input_dim].copy_(checkpoint_weight)
+        expanded_state_dict[first_layer_key] = expanded_weight
+
+        policy_model.load_state_dict(expanded_state_dict, strict=True)
+        print(  # noqa: T201
+            "Expanded actor g1_dyn checkpoint input "
+            f"from {old_input_dim} to {new_input_dim}: copied old columns, "
+            f"zero-initialized {new_input_dim - old_input_dim} new columns."
+        )
+
     def load_checkpoint(self, checkpoint_path, resume=False):  # noqa: D417
         """Load a checkpoint to restore model weights and optionally full training state.
 
@@ -2262,11 +2321,16 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         # Load model state
         model = self.accelerator.unwrap_model(self.model)
         if "actor_model_state_dict" in checkpoint:
-            model.policy.load_state_dict(checkpoint["actor_model_state_dict"])
+            self._load_policy_state_dict(
+                model.policy,
+                checkpoint["actor_model_state_dict"],
+                resume=resume,
+            )
         elif "policy_state_dict" in checkpoint:
-            model.policy.load_state_dict(
+            self._load_policy_state_dict(
+                model.policy,
                 checkpoint["policy_state_dict"],
-                strict=self.config.get("strict_policy_checkpoint_loading", False),
+                resume=resume,
             )
         if "value_state_dict" in checkpoint and model.value_model is not None:
             self._load_value_state_dict(

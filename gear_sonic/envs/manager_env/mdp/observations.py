@@ -156,6 +156,10 @@ class PolicyCfg(ObsGroup):
     # Terrain observations
     height_map_flat = None
 
+    # Plan C actor-only relative root error. Keep these after all release terms.
+    plan_c_motion_anchor_pos_b = None
+    plan_c_motion_anchor_ori_b = None
+
 
 @configclass
 class PolicyAtmCfg(ObsGroup):

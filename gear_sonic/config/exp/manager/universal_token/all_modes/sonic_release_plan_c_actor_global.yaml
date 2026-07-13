@@ -1,0 +1,23 @@
+# @package _global_
+# Plan C extends Plan B by exposing relative root error to the actor. The
+# appended g1_dyn columns are zero-initialized when loading an older checkpoint.
+
+defaults:
+  - /exp/manager/universal_token/all_modes/sonic_release_plan_b_critic_global
+  - override /manager_env/observations/policy: local_dir_hist_plan_c_global
+  - _self_
+
+exp_var: plan_c_actor_global_train_debug_10pct
+
+algo:
+  config:
+    expand_actor_input_from_checkpoint: true
+    strict_policy_checkpoint_loading: true
+    compute_aux_loss: false
+    actor:
+      has_aux_loss: false
+      backbone:
+        freeze_encoders: true
+        decoders:
+          g1_kin:
+            freeze: true
