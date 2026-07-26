@@ -286,7 +286,19 @@ def main(config: OmegaConf):
     meta_path = Path(config.experiment_dir) / "meta.yaml"
     if meta_path.exists():
         meta = yaml.safe_load(open(meta_path))
-        config.wandb.wandb_id = meta["wandb_run"]
+        meta_wandb_id = meta.get("wandb_run")
+        configured_wandb_id = config.wandb.get("wandb_id")
+        if (
+            configured_wandb_id is not None
+            and meta_wandb_id is not None
+            and configured_wandb_id != meta_wandb_id
+        ):
+            raise ValueError(
+                "Configured W&B run ID does not match the experiment metadata: "
+                f"configured={configured_wandb_id}, meta={meta_wandb_id}"
+            )
+        if meta_wandb_id is not None:
+            config.wandb.wandb_id = meta_wandb_id
         print(f"resume wandb from run: {config.wandb.wandb_id}")
 
     unresolved_conf = OmegaConf.to_container(config, resolve=False)
@@ -307,7 +319,7 @@ def main(config: OmegaConf):
             "dir": wandb_dir,
             "id": config.wandb.wandb_id,
             "group": wandb_group,
-            "resume": "allow",
+            "resume": "must" if config.wandb.wandb_id is not None else "allow",
         }
         if wandb_mode is not None:
             wandb_init_kwargs["mode"] = wandb_mode

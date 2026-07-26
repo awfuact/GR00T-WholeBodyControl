@@ -1919,6 +1919,8 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
                 break
 
         if self.control.should_training_stop:
+            if common.wandb_run_exists():
+                wandb.finish()
             return
 
         # HF trainer specifics
@@ -2160,6 +2162,7 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
             new_lr = min(self.adaptive_lr_max, self.args.learning_rate * 1.5)
         else:
             new_lr = self.args.learning_rate
+        new_lr = min(self.adaptive_lr_max, max(self.adaptive_lr_min, new_lr))
         self.args.learning_rate = new_lr
 
         for param_group in optimizer.param_groups:
@@ -2349,7 +2352,17 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
 
                 # Update learning rate if available
                 if "args" in checkpoint and hasattr(checkpoint["args"], "learning_rate"):
-                    self.args.learning_rate = checkpoint["args"].learning_rate
+                    checkpoint_learning_rate = checkpoint["args"].learning_rate
+                    self.args.learning_rate = min(
+                        self.adaptive_lr_max,
+                        max(self.adaptive_lr_min, checkpoint_learning_rate),
+                    )
+                    if self.args.learning_rate != checkpoint_learning_rate:
+                        print(  # noqa: T201
+                            "Clamped resumed adaptive learning rate "
+                            f"from {checkpoint_learning_rate} to {self.args.learning_rate} "
+                            f"within [{self.adaptive_lr_min}, {self.adaptive_lr_max}]."
+                        )
                     for param_group in self.optimizer.param_groups:
                         param_group["lr"] = self.args.learning_rate
 
