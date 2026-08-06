@@ -26,6 +26,20 @@ EXPECTED_MODEL_COUNT = 3
 EXPECTED_CONDITION_COUNT = 17
 EXPECTED_SAMPLES_PER_CONDITION = 128
 
+# MuJoCo body indices for the two ankle-roll links. Each foot has four spherical
+# contact geoms whose local centers/radius are defined in g1_29dof_rev_1_0.xml.
+MUJOCO_ANKLE_ROLL_BODY_INDICES = np.asarray([6, 12], dtype=np.int64)
+FOOT_CONTACT_SPHERE_CENTERS_M = np.asarray(
+    [
+        [-0.05, 0.025, -0.03],
+        [-0.05, -0.025, -0.03],
+        [0.12, 0.03, -0.03],
+        [0.12, -0.03, -0.03],
+    ],
+    dtype=np.float32,
+)
+FOOT_CONTACT_SPHERE_RADIUS_M = 0.005
+
 # Indexing an IsaacLab-ordered body tensor with this array produces MuJoCo/MJCF order.
 # This cannot be imported from robots/g1.py in a preprocessing-only process because that
 # module imports IsaacLab and requires an initialized Isaac Sim Python environment.
@@ -396,6 +410,50 @@ def _convert_sample_to_motion_entry(
     }
 
 
+def _compute_initial_support_grounding_offsets(
+    joint_pos_isaaclab: np.ndarray,
+    root_pos_w: np.ndarray,
+    root_quat_wxyz: np.ndarray,
+    humanoid_fk: Any,
+) -> np.ndarray:
+    """Return one constant root-Z shift per sample that places the lowest foot contact at Z=0."""
+    joint_pos_mujoco = joint_pos_isaaclab[:, 0, MJ_TO_IL]  # (S, 29) float32, radians
+    initial_qpos_mujoco = torch.cat(
+        [
+            torch.from_numpy(root_pos_w[:, 0]).float(),  # (S, 3) float32 CPU, meters
+            torch.from_numpy(root_quat_wxyz[:, 0]).float(),  # (S, 4) float32 CPU, wxyz
+            torch.from_numpy(joint_pos_mujoco).float(),  # (S, 29) float32 CPU, radians
+        ],
+        dim=-1,
+    )  # (S, 36) float32 CPU
+    initial_body_pos_mujoco, initial_body_rot_mujoco = (
+        humanoid_fk.qpos_to_global_transforms(
+            initial_qpos_mujoco,
+            root_quat_wxyz=True,
+            use_parallel_fk=True,
+        )
+    )
+
+    foot_body_pos = initial_body_pos_mujoco[
+        :, MUJOCO_ANKLE_ROLL_BODY_INDICES
+    ]  # (S, 2, 3) float32 CPU, meters
+    foot_body_rot = initial_body_rot_mujoco[
+        :, MUJOCO_ANKLE_ROLL_BODY_INDICES
+    ]  # (S, 2, 3, 3) float32 CPU
+    contact_centers_local = torch.from_numpy(
+        FOOT_CONTACT_SPHERE_CENTERS_M
+    )  # (4, 3) float32 CPU, meters
+    contact_centers_world = foot_body_pos[:, :, None, :] + torch.einsum(
+        "sfij,pj->sfpi",
+        foot_body_rot,
+        contact_centers_local,
+    )  # (S, 2, 4, 3) float32 CPU, meters
+    lowest_contact_z = (
+        contact_centers_world[..., 2].amin(dim=(1, 2)) - FOOT_CONTACT_SPHERE_RADIUS_M
+    )  # (S,) float32 CPU, meters
+    return (-lowest_contact_z).cpu().numpy().astype(np.float32)  # (S,) float32, meters
+
+
 def _atomic_joblib_dump(value: Any, output_path: str) -> None:
     temporary_path = output_path + ".tmp"
     joblib.dump(value, temporary_path, compress=3)
@@ -416,6 +474,8 @@ def prepare_motion_lib(
     maximum_validation_samples_per_file: int,
     maximum_validation_frames_per_file: int,
     validation_tolerance_m: float,
+    ground_initial_support: bool,
+    overwrite_existing_motions: bool,
 ) -> str:
     """Convert all model/condition/sample entries and return the manifest path."""
     dataset_root = os.path.abspath(dataset_root)
@@ -433,8 +493,15 @@ def prepare_motion_lib(
             tolerance_m=validation_tolerance_m,
         )
 
+    grounding_humanoid_fk = None
+    if ground_initial_support:
+        from gear_sonic.data_process.convert_soma_csv_to_motion_lib import init_humanoid_fk
+
+        grounding_humanoid_fk = init_humanoid_fk()
+
     error_log_path = os.path.join(output_root, "conversion_errors.log")
     motion_records: list[dict[str, Any]] = []
+    applied_root_z_offsets_m: list[float] = []
     failed_motion_count = 0
     with open(error_log_path, "a", encoding="utf-8", buffering=1) as error_log:
         for source_file in source_files:
@@ -456,6 +523,15 @@ def prepare_motion_lib(
                     root_pos_w = npz_data["root_pos_w"]  # (S, T, 3) float32, meters
                     root_quat_wxyz = npz_data["root_quat_w"]  # (S, T, 4) float32, wxyz
                     source_sample_indices = npz_data["sample_indices"].astype(np.int64)
+                    if ground_initial_support:
+                        root_z_offsets_m = _compute_initial_support_grounding_offsets(
+                            joint_pos_isaaclab=joint_pos,
+                            root_pos_w=root_pos_w,
+                            root_quat_wxyz=root_quat_wxyz,
+                            humanoid_fk=grounding_humanoid_fk,
+                        )  # (S,) float32, meters
+                    else:
+                        root_z_offsets_m = np.zeros(num_samples, dtype=np.float32)  # (S,) float32
 
                     for sample_offset in range(num_samples):
                         source_sample_index = int(source_sample_indices[sample_offset])
@@ -465,14 +541,18 @@ def prepare_motion_lib(
                         )
                         output_path = os.path.join(output_directory, motion_key + ".pkl")
                         try:
-                            if not os.path.exists(output_path):
+                            root_z_offset_m = float(root_z_offsets_m[sample_offset])
+                            if overwrite_existing_motions or not os.path.exists(output_path):
+                                grounded_root_pos_w = root_pos_w[sample_offset].copy()
+                                grounded_root_pos_w[:, 2] += root_z_offset_m
                                 motion_entry = _convert_sample_to_motion_entry(
                                     joint_pos_isaaclab=joint_pos[sample_offset],
-                                    root_pos_w=root_pos_w[sample_offset],
+                                    root_pos_w=grounded_root_pos_w,
                                     root_quat_wxyz=root_quat_wxyz[sample_offset],
                                     fps=fps,
                                 )
                                 _atomic_joblib_dump({motion_key: motion_entry}, output_path)
+                            applied_root_z_offsets_m.append(root_z_offset_m)
                             motion_records.append(
                                 {
                                     "motion_key": motion_key,
@@ -483,6 +563,7 @@ def prepare_motion_lib(
                                     "source_sample_index": source_sample_index,
                                     "num_frames": num_frames,
                                     "fps": fps,
+                                    "root_z_offset_m": root_z_offset_m,
                                     "source_npz": npz_path,
                                     "motion_pkl": output_path,
                                 }
@@ -529,6 +610,20 @@ def prepare_motion_lib(
         "motion_keys": motion_keys,
         "motions": motion_records,
         "coordinate_validation": coordinate_validation,
+        "initial_support_grounding": {
+            "enabled": ground_initial_support,
+            "method": (
+                "constant per-motion root-Z shift placing the lowest initial G1 foot "
+                "contact sphere at world Z=0"
+            ),
+            "foot_body_order": "MuJoCo/MJCF",
+            "foot_body_indices": MUJOCO_ANKLE_ROLL_BODY_INDICES.tolist(),
+            "contact_sphere_centers_m": FOOT_CONTACT_SPHERE_CENTERS_M.tolist(),
+            "contact_sphere_radius_m": FOOT_CONTACT_SPHERE_RADIUS_M,
+            "minimum_root_z_offset_m": float(np.min(applied_root_z_offsets_m)),
+            "maximum_root_z_offset_m": float(np.max(applied_root_z_offsets_m)),
+            "mean_root_z_offset_m": float(np.mean(applied_root_z_offsets_m)),
+        },
     }
     manifest_path = os.path.join(output_root, "manifest.json")
     _atomic_json_dump(manifest, manifest_path)
@@ -553,6 +648,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--maximum-validation-samples-per-file", type=int, default=128)
     parser.add_argument("--maximum-validation-frames-per-file", type=int, default=32)
     parser.add_argument("--validation-tolerance-m", type=float, default=1e-4)
+    parser.add_argument(
+        "--no-ground-initial-support",
+        action="store_true",
+        help="Keep the source root height instead of grounding the initial foot contacts.",
+    )
+    parser.add_argument("--overwrite-existing-motions", action="store_true")
     return parser.parse_args()
 
 
@@ -565,6 +666,8 @@ def main() -> None:
         maximum_validation_samples_per_file=args.maximum_validation_samples_per_file,
         maximum_validation_frames_per_file=args.maximum_validation_frames_per_file,
         validation_tolerance_m=args.validation_tolerance_m,
+        ground_initial_support=not args.no_ground_initial_support,
+        overwrite_existing_motions=args.overwrite_existing_motions,
     )
 
 

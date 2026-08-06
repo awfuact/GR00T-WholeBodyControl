@@ -111,7 +111,16 @@ class ImEvalCallback(TrainerCallback):
     """Callback to evaluate motion imtiation during training. Supports multigpu ."""
 
     def __init__(
-        self, eval_frequency, empty_cache_freq=20, eval_only=False, output_dir=None, log_keys=None
+        self,
+        eval_frequency,
+        empty_cache_freq=20,
+        eval_only=False,
+        output_dir=None,
+        log_keys=None,
+        full_rollout_tracking=False,
+        full_rollout_anchor_height_threshold_m=0.25,
+        full_rollout_anchor_orientation_squared_threshold=1.0,
+        full_rollout_end_effector_height_threshold_m=0.25,
     ):
         super().__init__()
         self.eval_frequency = eval_frequency
@@ -122,6 +131,14 @@ class ImEvalCallback(TrainerCallback):
         self.render_only = False
         self.log_keys = log_keys
         self._has_object = False
+        self.full_rollout_tracking = full_rollout_tracking
+        self.full_rollout_anchor_height_threshold_m = full_rollout_anchor_height_threshold_m
+        self.full_rollout_anchor_orientation_squared_threshold = (
+            full_rollout_anchor_orientation_squared_threshold
+        )
+        self.full_rollout_end_effector_height_threshold_m = (
+            full_rollout_end_effector_height_threshold_m
+        )
 
     def on_step_end(self, args, state, control, **kwargs):
 
@@ -357,6 +374,54 @@ class ImEvalCallback(TrainerCallback):
             # Gracefully handle missing object, motion data, or shape mismatches
             pass
 
+    def _compute_full_rollout_tracking_failure(self) -> torch.Tensor:
+        """Evaluate the standard tracking thresholds without terminating the simulation."""
+        command = self.env.motion_command
+        anchor_height_error = (
+            command.anchor_pos_w[:, 2] - command.robot_anchor_pos_w[:, 2]
+        ).abs()  # (num_envs,) float32 cuda, meters
+        anchor_orientation_error = quat_error_magnitude(
+            command.anchor_quat_w,
+            command.robot_anchor_quat_w,
+        )  # (num_envs,) float32 cuda, radians
+
+        end_effector_body_names = {
+            "left_ankle_roll_link",
+            "right_ankle_roll_link",
+            "left_wrist_yaw_link",
+            "right_wrist_yaw_link",
+        }
+        end_effector_body_indices = [
+            body_index
+            for body_index, body_name in enumerate(command.cfg.body_names)
+            if body_name in end_effector_body_names
+        ]
+        if len(end_effector_body_indices) != len(end_effector_body_names):
+            found_body_names = {
+                command.cfg.body_names[body_index]
+                for body_index in end_effector_body_indices
+            }
+            missing_body_names = sorted(end_effector_body_names - found_body_names)
+            raise ValueError(f"Missing full-rollout end-effector bodies: {missing_body_names}")
+        end_effector_height_error = (
+            command.body_pos_relative_w[:, end_effector_body_indices, 2]
+            - command.robot_body_pos_w[:, end_effector_body_indices, 2]
+        ).abs()  # (num_envs, 4) float32 cuda, meters
+
+        exceeded_anchor_height = anchor_height_error.gt(
+            self.full_rollout_anchor_height_threshold_m
+        )
+        exceeded_anchor_orientation = anchor_orientation_error.square().gt(
+            self.full_rollout_anchor_orientation_squared_threshold
+        )
+        exceeded_end_effector_height = end_effector_height_error.gt(
+            self.full_rollout_end_effector_height_threshold_m
+        ).any(dim=-1)
+        return torch.logical_or(
+            torch.logical_or(exceeded_anchor_height, exceeded_anchor_orientation),
+            exceeded_end_effector_height,
+        )  # (num_envs,) bool cuda
+
     def env_step(self, actor_state):
         obs_dict, rewards, dones, extras = self.env.step(actor_state)
         actor_state.update({"obs": obs_dict, "rewards": rewards, "dones": dones, "extras": extras})
@@ -395,18 +460,35 @@ class ImEvalCallback(TrainerCallback):
         # self.gt_rot.append(self.env.extras['ref_body_rot_extend'].cpu().numpy())
         # self.pred_rot.append(self.env._rigid_body_rot_extend.cpu().numpy())
 
-        died = actor_state["dones"]
-        died[actor_state["extras"]["time_outs"]] = False
-
-        termination_state = torch.logical_and(
-            self.curr_steps <= self.env._motion_lib.get_motion_num_steps(self.env.motion_ids) - 1,
-            died,
-        )  # if terminate after the last frame, then it is not a termination. curr_step is one step behind simulation.
+        if self.full_rollout_tracking:
+            exceeded_tracking_threshold = self._compute_full_rollout_tracking_failure()
+            termination_state = torch.logical_and(
+                self.curr_steps
+                <= self.env._motion_lib.get_motion_num_steps(self.env.motion_ids) - 1,
+                exceeded_tracking_threshold,
+            )
+        else:
+            died = actor_state["dones"]
+            died[actor_state["extras"]["time_outs"]] = False
+            termination_state = torch.logical_and(
+                self.curr_steps
+                <= self.env._motion_lib.get_motion_num_steps(self.env.motion_ids) - 1,
+                died,
+            )  # if terminate after the last frame, then it is not a termination. curr_step is one step behind simulation.
         self.terminate_state = torch.logical_or(termination_state, self.terminate_state)
 
         self.progress_state[~self.terminate_state] += 1
 
-        if (~self.terminate_state).sum() > 0:
+        if self.full_rollout_tracking:
+            max_possible_id = self.env._motion_lib._num_unique_motions - 1
+            curr_ids = self.env._motion_lib._curr_motion_ids
+            motion_num_steps = self.env._motion_lib.get_motion_num_steps(self.env.motion_ids)
+            if (max_possible_id == curr_ids).sum() > 0:
+                bound = (max_possible_id == curr_ids).nonzero()[0] + 1
+                curr_max = motion_num_steps[:bound].max().item()
+            else:
+                curr_max = motion_num_steps.max().item()
+        elif (~self.terminate_state).sum() > 0:
             max_possible_id = self.env._motion_lib._num_unique_motions - 1
             curr_ids = self.env._motion_lib._curr_motion_ids
             if (max_possible_id == curr_ids).sum() > 0:  # When you are running out of motions.
@@ -435,7 +517,8 @@ class ImEvalCallback(TrainerCallback):
         else:
             curr_max = self.env._motion_lib.get_motion_num_steps(self.env.motion_ids).max().item()
 
-        if self.steps_pbar is None and (~self.terminate_state).sum() > 0:
+        rollout_is_active = self.full_rollout_tracking or (~self.terminate_state).sum() > 0
+        if self.steps_pbar is None and rollout_is_active:
             self.steps_pbar = tqdm(total=int(curr_max), desc="Sequence progress", leave=False)
 
         if self.steps_pbar is not None:
@@ -445,7 +528,11 @@ class ImEvalCallback(TrainerCallback):
                 self.steps_pbar.refresh()
 
         self.curr_steps += 1
-        if self.curr_steps >= curr_max or self.terminate_state.sum() == self.env.num_envs:
+        all_envs_failed_with_early_termination = (
+            not self.full_rollout_tracking
+            and self.terminate_state.sum() == self.env.num_envs
+        )
+        if self.curr_steps >= curr_max or all_envs_failed_with_early_termination:
             if self.steps_pbar is not None:
                 self.steps_pbar.close()
                 self.steps_pbar = None

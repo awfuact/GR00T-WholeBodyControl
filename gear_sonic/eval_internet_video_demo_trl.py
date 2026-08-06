@@ -181,11 +181,21 @@ def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
         if motion_lib_config.get("adaptive_sampling", None) is not None:
             motion_lib_config.adaptive_sampling.enable = False
 
+        full_rollout_tracking = bool(
+            config.callbacks.im_eval.get("full_rollout_tracking", False)
+        )
+        if full_rollout_tracking:
+            termination_config = config.manager_env.terminations
+            for termination_name in list(termination_config.keys()):
+                if termination_name not in {"_target_", "time_out"}:
+                    termination_config.pop(termination_name)
+
     logger.info(
         "Configured internet-video evaluation: "
         f"motions={len(motion_keys)}, models={manifest['model_names']}, "
         f"conditions={len(manifest['condition_names'])}, "
-        f"max_coordinate_validation_error={maximum_fk_error_m:.3e} m"
+        f"max_coordinate_validation_error={maximum_fk_error_m:.3e} m, "
+        f"full_rollout_tracking={full_rollout_tracking}"
     )
 
 

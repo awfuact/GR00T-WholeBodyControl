@@ -33,7 +33,8 @@ cd "${PROJECT_ROOT}"
 if [[ "${RUN_PREPARE}" == "1" ]]; then
     "${PYTHON_BIN}" gear_sonic/data_process/prepare_internet_video_demo_motion_lib.py \
         --dataset-root "${DATASET_ROOT}" \
-        --output-root "${MOTION_CACHE_ROOT}"
+        --output-root "${MOTION_CACHE_ROOT}" \
+        --overwrite-existing-motions
 fi
 
 if [[ "${RUN_EVAL}" == "1" ]]; then
@@ -47,8 +48,9 @@ if [[ "${RUN_EVAL}" == "1" ]]; then
         ++run_eval_loop=False \
         ++use_encoder=g1 \
         ++num_envs="${NUM_ENVS}" \
+        ++callbacks.im_eval.full_rollout_tracking=True \
         ++internet_video_manifest="${MANIFEST_JSON}" \
-        "+manager_env/terminations=tracking/eval" \
+        "+manager_env/terminations=tracking/full_rollout" \
         ++eval_output_dir="${EVAL_OUTPUT_DIR}"
 fi
 

@@ -3,3 +3,7 @@ im_eval:
   eval_frequency: 1
   eval_only: true
   output_dir: ${experiment_dir}/eval_metrics
+  full_rollout_tracking: false
+  full_rollout_anchor_height_threshold_m: 0.25
+  full_rollout_anchor_orientation_squared_threshold: 1.0
+  full_rollout_end_effector_height_threshold_m: 0.25
