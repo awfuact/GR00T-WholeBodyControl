@@ -10,6 +10,9 @@ from typing import Any
 import numpy as np
 import torch
 
+from gear_sonic.data_process.physmodpo_direct_npz_motion_manifest import (
+    get_motion_keys_and_records_from_manifest,
+)
 from gear_sonic.data_process.resample_g1_tracked_motion_fields_at_explicit_timestamps import (
     resample_g1_tracked_motion_fields_at_explicit_timestamps,
 )
@@ -48,13 +51,9 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
 
         with open(self.motion_dataset_manifest_path, encoding="utf-8") as manifest_file:
             self.motion_dataset_manifest = json.load(manifest_file)
-        self.motion_dataset_records: list[dict[str, Any]] = self.motion_dataset_manifest[
-            "motions"
-        ]
-        manifest_motion_keys = self.motion_dataset_manifest["motion_keys"]
-        record_motion_keys = [record["motion_key"] for record in self.motion_dataset_records]
-        if record_motion_keys != manifest_motion_keys:
-            raise ValueError("Manifest motions and motion_keys are not in the same order")
+        _, self.motion_dataset_records = (
+            get_motion_keys_and_records_from_manifest(self.motion_dataset_manifest)
+        )
 
         self.expected_condition_count = int(self.motion_dataset_manifest["model_count"]) * int(
             self.motion_dataset_manifest["condition_count"]

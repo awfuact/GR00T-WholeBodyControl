@@ -97,6 +97,10 @@ import omegaconf
 import yaml
 
 from gear_sonic import train_agent_trl
+from gear_sonic.data_process.physmodpo_direct_npz_motion_manifest import (
+    PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT,
+    get_motion_keys_and_records_from_manifest,
+)
 from gear_sonic.trl.utils import common as trl_utils_common
 from gear_sonic.trl.utils import scheduler
 from gear_sonic.utils import common as rl_utils_common
@@ -261,7 +265,7 @@ def _load_and_validate_motion_manifest(
         raise ValueError("Manifest condition_names length does not match condition_count")
     expected_motion_count = model_count * condition_count * samples_per_condition
 
-    motion_keys = list(manifest["motion_keys"])
+    motion_keys, motion_records = get_motion_keys_and_records_from_manifest(manifest)
     if motion_keys != sorted(motion_keys):
         raise ValueError("Manifest motion_keys must be sorted for deterministic evaluation")
     if len(motion_keys) != expected_motion_count or len(set(motion_keys)) != len(motion_keys):
@@ -282,8 +286,27 @@ def _load_and_validate_motion_manifest(
                 f"tolerance {validation_tolerance_m} m"
             )
 
-    motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
-    if validate_motion_files:
+    is_direct_npz_manifest = (
+        manifest.get("format") == PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT
+    )
+    if is_direct_npz_manifest:
+        conditions = list(manifest["conditions"])
+        if len(conditions) != condition_count:
+            raise ValueError(
+                f"Expected {condition_count} direct NPZ conditions, found {len(conditions)}"
+            )
+        if validate_motion_files:
+            missing_npz_paths = sorted(
+                condition["npz_path"]
+                for condition in conditions
+                if not os.path.isfile(condition["npz_path"])
+            )
+            if missing_npz_paths:
+                raise FileNotFoundError(
+                    f"Direct NPZ manifest has missing source files: {missing_npz_paths[:10]}"
+                )
+    elif validate_motion_files:
+        motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
         actual_motion_keys: list[str] = []
         for _, directory_names, file_names in os.walk(motion_lib_directory):
             directory_names.sort()
@@ -301,7 +324,20 @@ def _load_and_validate_motion_manifest(
                 "Prepared motion-lib files do not match the manifest: "
                 f"missing={missing_keys[:10]}, unexpected={unexpected_keys[:10]}"
             )
+    if len(motion_records) != expected_motion_count:
+        raise ValueError(
+            f"Expected {expected_motion_count} motion records, found {len(motion_records)}"
+        )
     return manifest
+
+
+def _motion_library_source_path(
+    manifest: dict[str, Any],
+    manifest_path: str,
+) -> str:
+    if manifest.get("format") == PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT:
+        return os.path.abspath(manifest_path)
+    return os.path.abspath(str(manifest["motion_lib_dir"]))
 
 
 def _configure_batched_motion_tracking_eval(
@@ -314,8 +350,8 @@ def _configure_batched_motion_tracking_eval(
         manifest_path,
         validate_motion_files=True,
     )
-    motion_keys = list(manifest["motion_keys"])
-    motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
+    motion_keys, _ = get_motion_keys_and_records_from_manifest(manifest)
+    motion_library_source_path = _motion_library_source_path(manifest, manifest_path)
     eval_output_directory = job["eval_output_dir"]
     tracked_motion_output_directory = job["tracked_motion_output_dir"]
     coordinate_validation = manifest.get("coordinate_validation", None)
@@ -329,11 +365,17 @@ def _configure_batched_motion_tracking_eval(
         config.motion_dataset_manifest = manifest_path
         config.eval_output_dir = eval_output_directory
         config.tracked_motion_output_dir = tracked_motion_output_directory
+        config.use_physmodpo_direct_npz_motion_lib = (
+            manifest.get("format") == PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT
+        )
         motion_lib_config = config.manager_env.commands.motion.motion_lib_cfg
-        motion_lib_config.motion_file = motion_lib_directory
+        motion_lib_config.motion_file = motion_library_source_path
         motion_lib_config.smpl_motion_file = "zeros"
         motion_lib_config.num_load_jobs = 1
         motion_lib_config.filter_motion_keys = motion_keys
+        motion_lib_config.direct_npz_samples_per_condition = int(
+            manifest["samples_per_condition"]
+        )
         if motion_lib_config.get("adaptive_sampling", None) is not None:
             motion_lib_config.adaptive_sampling.enable = False
 
@@ -371,14 +413,21 @@ def _configure_batched_motion_tracking_eval(
 def _replace_environment_motion_library(
     env: Any,
     manifest: dict[str, Any],
+    manifest_path: str,
 ) -> None:
     """Replace only MotionLib data while preserving the live Isaac scene and robots."""
     previous_motion_library = env._motion_lib
     motion_library_config = copy.deepcopy(previous_motion_library.m_cfg)
-    motion_library_config.motion_file = os.path.abspath(str(manifest["motion_lib_dir"]))
+    motion_keys, _ = get_motion_keys_and_records_from_manifest(manifest)
+    motion_library_config.motion_file = _motion_library_source_path(
+        manifest, manifest_path
+    )
     motion_library_config.smpl_motion_file = "zeros"
-    motion_library_config.filter_motion_keys = list(manifest["motion_keys"])
+    motion_library_config.filter_motion_keys = motion_keys
     motion_library_config.num_load_jobs = 1
+    motion_library_config.direct_npz_samples_per_condition = int(
+        manifest["samples_per_condition"]
+    )
     if motion_library_config.get("adaptive_sampling", None) is not None:
         motion_library_config.adaptive_sampling.enable = False
 
@@ -421,12 +470,12 @@ def _write_motion_tracking_job_completion_marker(
     metrics_path = os.path.join(job["eval_output_dir"], "metrics_eval.json")
     if not os.path.isfile(metrics_path):
         raise FileNotFoundError(f"Completed evaluation did not write {metrics_path}")
-    completion_marker_path = os.path.join(
-        os.path.dirname(job["motion_dataset_manifest"]),
-        "..",
-        "motion_tracking_complete.json",
+    completion_marker_path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(job["eval_output_dir"]),
+            "motion_tracking_complete.json",
+        )
     )
-    completion_marker_path = os.path.abspath(completion_marker_path)
     _atomic_json_dump(
         {
             "format_version": 1,
@@ -771,6 +820,16 @@ def main(override_config: omegaconf.OmegaConf):
                     if "motion_lib_cfg" in env_config.commands.motion:
                         env_config.commands.motion.motion_lib_cfg.filter_motion_keys = filter_keys
 
+    if config.get("use_physmodpo_direct_npz_motion_lib", False):
+        from gear_sonic.envs.manager_env.mdp import commands as manager_env_commands
+        from gear_sonic.utils.motion_lib.physmodpo_direct_npz_motion_lib_robot import (
+            PhysMoDPODirectNpzMotionLibRobot,
+        )
+
+        manager_env_commands.motion_lib_robot.MotionLibRobot = (
+            PhysMoDPODirectNpzMotionLibRobot
+        )
+
     env = train_agent_trl.create_manager_env(config, device, args_cli)
 
     module_dim_dict = getattr(config.algo.config, "module_dim", {})
@@ -985,7 +1044,11 @@ def main(override_config: omegaconf.OmegaConf):
                 motion_tracking_job["motion_dataset_manifest"],
                 validate_motion_files=False,
             )
-            _replace_environment_motion_library(env, motion_tracking_manifest)
+            _replace_environment_motion_library(
+                env,
+                motion_tracking_manifest,
+                motion_tracking_job["motion_dataset_manifest"],
+            )
 
         logger.info(
             f"Running motion tracking job {job_index + 1}/{len(motion_tracking_jobs)}: "

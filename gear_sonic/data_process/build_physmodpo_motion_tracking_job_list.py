@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Build a resumable PhysMoDPO job list for one persistent SONIC simulator."""
+"""Build resumable direct-NPZ PhysMoDPO jobs for one persistent SONIC simulator."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 from typing import Any
 
-from gear_sonic.data_process.physmodpo_sharded_tracker_candidate_reader import (
-    PHYSMODPO_SOURCE_FORMAT,
+from gear_sonic.data_process.physmodpo_direct_npz_motion_manifest import (
+    build_physmodpo_direct_npz_motion_manifest,
+    save_physmodpo_direct_npz_motion_manifest,
+    slice_physmodpo_direct_npz_motion_manifest,
+)
+
+
+_PHYSMODPO_MOTION_KEY_PATTERN = re.compile(
+    r"^(?P<model_name>.+)__condition_(?P<condition_index>\d{6})__sample_(?P<sample_offset>\d{3})$"
 )
 
 
@@ -19,28 +27,6 @@ def _atomic_json_dump(value: Any, output_path: str) -> None:
     with open(temporary_output_path, "w", encoding="utf-8") as output_file:
         json.dump(value, output_file, indent=2, ensure_ascii=False)
     os.replace(temporary_output_path, output_path)
-
-
-def _expected_tracked_motion_paths(
-    manifest: dict[str, Any],
-    tracked_motion_output_directory: str,
-) -> set[str]:
-    condition_identities = {
-        (
-            record["model_name"],
-            int(record["condition_index"]),
-            record["condition_name"],
-        )
-        for record in manifest["motions"]
-    }
-    return {
-        os.path.join(
-            tracked_motion_output_directory,
-            model_name,
-            f"condition_{condition_index:03d}__{condition_name}__tracked_30fps.npz",
-        )
-        for model_name, condition_index, condition_name in condition_identities
-    }
 
 
 def _list_tracked_motion_paths(tracked_motion_output_directory: str) -> set[str]:
@@ -95,75 +81,134 @@ def _rank_error_logs_are_complete(
     )
 
 
-def _legacy_chunk_output_is_complete(
-    *,
-    output_root: str,
-    manifest_path: str,
-    eval_output_directory: str,
-    tracked_motion_output_directory: str,
-    num_processes: int,
-) -> bool:
-    """Validate outputs made before atomic completion markers were introduced."""
-    metrics_path = os.path.join(eval_output_directory, "metrics_eval.json")
-    if not os.path.isfile(manifest_path) or not os.path.isfile(metrics_path):
-        return False
-    if _has_temporary_output(output_root):
-        return False
-    conversion_error_log_path = os.path.join(
-        os.path.dirname(manifest_path), "conversion_errors.log"
-    )
-    if os.path.isfile(conversion_error_log_path) and os.path.getsize(conversion_error_log_path) > 0:
-        return False
-    if not _rank_error_logs_are_complete(tracked_motion_output_directory, num_processes):
-        return False
-
-    with open(manifest_path, encoding="utf-8") as manifest_file:
-        manifest = json.load(manifest_file)
-    with open(metrics_path, encoding="utf-8") as metrics_file:
-        metrics = json.load(metrics_file)
-    motion_keys = list(manifest["motion_keys"])
-    all_metrics = metrics["eval/all_metrics_dict"]
-    if list(all_metrics["motion_keys"]) != motion_keys:
-        return False
-    required_per_motion_metric_names = (
-        "terminated",
-        "mpjpe_g",
-        "mpjpe_l",
-        "mpjpe_pa",
-    )
-    if any(
-        len(all_metrics[metric_name]) != len(motion_keys)
-        for metric_name in required_per_motion_metric_names
-    ):
-        return False
-
-    expected_tracked_motion_paths = _expected_tracked_motion_paths(
-        manifest,
-        tracked_motion_output_directory,
-    )
-    actual_tracked_motion_paths = _list_tracked_motion_paths(
-        tracked_motion_output_directory
-    )
-    return actual_tracked_motion_paths == expected_tracked_motion_paths
-
-
 def _completion_marker_matches(
     *,
     completion_marker_path: str,
     checkpoint_path: str,
-    manifest_path: str,
+    eval_output_directory: str,
+    tracked_motion_output_directory: str,
+    expected_motion_count: int,
+    expected_condition_count: int,
 ) -> bool:
+    """Accept old markers even when their no-longer-needed cache path was deleted."""
     if not os.path.isfile(completion_marker_path):
         return False
     with open(completion_marker_path, encoding="utf-8") as marker_file:
         marker = json.load(marker_file)
-    if int(marker.get("format_version", -1)) != 1:
-        return False
+    expected_metrics_path = os.path.abspath(
+        os.path.join(eval_output_directory, "metrics_eval.json")
+    )
     return (
-        os.path.abspath(str(marker.get("checkpoint", ""))) == checkpoint_path
-        and os.path.abspath(str(marker.get("motion_dataset_manifest", ""))) == manifest_path
-        and os.path.isfile(str(marker.get("metrics_path", "")))
-        and os.path.isdir(str(marker.get("tracked_motion_output_dir", "")))
+        int(marker.get("format_version", -1)) == 1
+        and os.path.abspath(str(marker.get("checkpoint", ""))) == checkpoint_path
+        and int(marker.get("motion_count", -1)) == expected_motion_count
+        and int(marker.get("condition_count", -1)) == expected_condition_count
+        and os.path.abspath(str(marker.get("metrics_path", "")))
+        == expected_metrics_path
+        and os.path.abspath(str(marker.get("tracked_motion_output_dir", "")))
+        == tracked_motion_output_directory
+        and os.path.isfile(expected_metrics_path)
+        and os.path.isdir(tracked_motion_output_directory)
+    )
+
+
+def _completed_output_without_marker_is_valid(
+    *,
+    output_root: str,
+    eval_output_directory: str,
+    tracked_motion_output_directory: str,
+    condition_start: int,
+    condition_end: int,
+    samples_per_condition: int,
+    num_processes: int,
+) -> tuple[bool, str | None]:
+    """Validate old output using metrics and exports only, without its deleted cache."""
+    metrics_path = os.path.join(eval_output_directory, "metrics_eval.json")
+    if not os.path.isfile(metrics_path) or _has_temporary_output(output_root):
+        return False, None
+    if not _rank_error_logs_are_complete(tracked_motion_output_directory, num_processes):
+        return False, None
+
+    with open(metrics_path, encoding="utf-8") as metrics_file:
+        all_metrics = json.load(metrics_file)["eval/all_metrics_dict"]
+    motion_keys = list(all_metrics["motion_keys"])
+    expected_motion_count = (condition_end - condition_start) * samples_per_condition
+    if (
+        len(motion_keys) != expected_motion_count
+        or motion_keys != sorted(motion_keys)
+        or len(set(motion_keys)) != expected_motion_count
+    ):
+        return False, None
+    for metric_name in ("terminated", "mpjpe_g", "mpjpe_l", "mpjpe_pa"):
+        if len(all_metrics[metric_name]) != expected_motion_count:
+            return False, None
+
+    parsed_motion_keys: list[tuple[str, int, int]] = []
+    for motion_key in motion_keys:
+        match = _PHYSMODPO_MOTION_KEY_PATTERN.fullmatch(motion_key)
+        if match is None:
+            return False, None
+        parsed_motion_keys.append(
+            (
+                match.group("model_name"),
+                int(match.group("condition_index")),
+                int(match.group("sample_offset")),
+            )
+        )
+    model_names = {model_name for model_name, _, _ in parsed_motion_keys}
+    if len(model_names) != 1:
+        return False, None
+    model_name = model_names.pop()
+    expected_condition_sample_pairs = {
+        (condition_index, sample_offset)
+        for condition_index in range(condition_start, condition_end)
+        for sample_offset in range(samples_per_condition)
+    }
+    actual_condition_sample_pairs = {
+        (condition_index, sample_offset)
+        for _, condition_index, sample_offset in parsed_motion_keys
+    }
+    if actual_condition_sample_pairs != expected_condition_sample_pairs:
+        return False, None
+
+    expected_tracked_motion_paths = {
+        os.path.join(
+            tracked_motion_output_directory,
+            model_name,
+            f"condition_{condition_index:03d}__condition_{condition_index:06d}__tracked_30fps.npz",
+        )
+        for condition_index in range(condition_start, condition_end)
+    }
+    if (
+        _list_tracked_motion_paths(tracked_motion_output_directory)
+        != expected_tracked_motion_paths
+    ):
+        return False, None
+    return True, model_name
+
+
+def _write_completion_marker_for_valid_legacy_output(
+    *,
+    completion_marker_path: str,
+    checkpoint_path: str,
+    direct_manifest_path: str,
+    eval_output_directory: str,
+    tracked_motion_output_directory: str,
+    motion_count: int,
+    condition_count: int,
+) -> None:
+    _atomic_json_dump(
+        {
+            "format_version": 1,
+            "checkpoint": checkpoint_path,
+            "motion_dataset_manifest": direct_manifest_path,
+            "motion_count": motion_count,
+            "condition_count": condition_count,
+            "metrics_path": os.path.join(eval_output_directory, "metrics_eval.json"),
+            "tracked_motion_output_dir": tracked_motion_output_directory,
+            "recovered_from_complete_output_without_marker": True,
+        },
+        completion_marker_path,
     )
 
 
@@ -184,7 +229,13 @@ def build_physmodpo_motion_tracking_jobs(
     overwrite_existing_motions: bool,
     trust_legacy_complete_output: bool,
 ) -> tuple[list[dict[str, Any]], list[int]]:
-    """Return incomplete jobs and chunk indices that can be safely resumed past."""
+    """Return direct-NPZ jobs and chunk indices that are already complete."""
+    del (
+        maximum_validation_samples_per_file,
+        maximum_validation_frames_per_file,
+        prepare_motions,
+        overwrite_existing_motions,
+    )
     shards_root = os.path.abspath(shards_root)
     output_root_base = os.path.abspath(output_root_base)
     checkpoint_path = os.path.abspath(checkpoint_path)
@@ -194,16 +245,35 @@ def build_physmodpo_motion_tracking_jobs(
             f"Chunk range [{first_chunk_index}, {last_chunk_index_exclusive}) is outside "
             f"[0, {chunk_count})"
         )
+    if first_chunk_index == last_chunk_index_exclusive:
+        return [], []
+
+    selected_condition_start = first_chunk_index * conditions_per_chunk
+    selected_condition_end = min(
+        last_chunk_index_exclusive * conditions_per_chunk,
+        total_conditions,
+    )
+    selected_range_manifest = build_physmodpo_direct_npz_motion_manifest(
+        shards_root=shards_root,
+        source_fps=source_fps,
+        condition_start=selected_condition_start,
+        condition_end=selected_condition_end,
+    )
 
     jobs: list[dict[str, Any]] = []
     completed_chunk_indices: list[int] = []
+    source_manifest_path = os.path.join(os.path.dirname(shards_root), "manifest.json")
+    with open(source_manifest_path, encoding="utf-8") as source_manifest_file:
+        source_manifest = json.load(source_manifest_file)
+    samples_per_condition = int(source_manifest["samples_per_condition"])
     for chunk_index in range(first_chunk_index, last_chunk_index_exclusive):
         condition_start = chunk_index * conditions_per_chunk
         condition_end = min(condition_start + conditions_per_chunk, total_conditions)
         chunk_label = f"{condition_start:06d}_{condition_end:06d}"
         output_root = os.path.join(output_root_base, f"chunk_{chunk_label}")
-        motion_cache_root = os.path.join(output_root, "motion_lib_cache")
-        manifest_path = os.path.join(motion_cache_root, "manifest.json")
+        direct_manifest_path = os.path.join(
+            output_root, "direct_npz_motion_manifest.json"
+        )
         eval_output_directory = os.path.join(output_root, "metrics")
         tracked_motion_output_directory = os.path.join(
             output_root, "tracked_motion_30fps"
@@ -211,52 +281,67 @@ def build_physmodpo_motion_tracking_jobs(
         completion_marker_path = os.path.join(
             output_root, "motion_tracking_complete.json"
         )
+        condition_count = condition_end - condition_start
+        motion_count = condition_count * samples_per_condition
 
         output_is_complete = _completion_marker_matches(
             completion_marker_path=completion_marker_path,
             checkpoint_path=checkpoint_path,
-            manifest_path=manifest_path,
+            eval_output_directory=eval_output_directory,
+            tracked_motion_output_directory=tracked_motion_output_directory,
+            expected_motion_count=motion_count,
+            expected_condition_count=condition_count,
         )
         if not output_is_complete and trust_legacy_complete_output:
-            output_is_complete = _legacy_chunk_output_is_complete(
+            output_is_complete, _ = _completed_output_without_marker_is_valid(
                 output_root=output_root,
-                manifest_path=manifest_path,
                 eval_output_directory=eval_output_directory,
                 tracked_motion_output_directory=tracked_motion_output_directory,
+                condition_start=condition_start,
+                condition_end=condition_end,
+                samples_per_condition=samples_per_condition,
                 num_processes=num_processes,
             )
+            if output_is_complete:
+                direct_manifest = slice_physmodpo_direct_npz_motion_manifest(
+                    selected_range_manifest,
+                    condition_start=condition_start,
+                    condition_end=condition_end,
+                )
+                save_physmodpo_direct_npz_motion_manifest(
+                    direct_manifest, direct_manifest_path
+                )
+                _write_completion_marker_for_valid_legacy_output(
+                    completion_marker_path=completion_marker_path,
+                    checkpoint_path=checkpoint_path,
+                    direct_manifest_path=direct_manifest_path,
+                    eval_output_directory=eval_output_directory,
+                    tracked_motion_output_directory=tracked_motion_output_directory,
+                    motion_count=motion_count,
+                    condition_count=condition_count,
+                )
         if output_is_complete:
             completed_chunk_indices.append(chunk_index)
             continue
 
-        job: dict[str, Any] = {
-            "chunk_index": chunk_index,
-            "condition_start": condition_start,
-            "condition_end": condition_end,
-            "motion_dataset_manifest": manifest_path,
-            "eval_output_dir": eval_output_directory,
-            "tracked_motion_output_dir": tracked_motion_output_directory,
-        }
-        if prepare_motions:
-            job["preparation"] = {
-                "dataset_root": shards_root,
-                "output_root": motion_cache_root,
-                "dataset_layout": PHYSMODPO_SOURCE_FORMAT,
-                "source_fps": source_fps,
+        direct_manifest = slice_physmodpo_direct_npz_motion_manifest(
+            selected_range_manifest,
+            condition_start=condition_start,
+            condition_end=condition_end,
+        )
+        save_physmodpo_direct_npz_motion_manifest(
+            direct_manifest, direct_manifest_path
+        )
+        jobs.append(
+            {
+                "chunk_index": chunk_index,
                 "condition_start": condition_start,
                 "condition_end": condition_end,
-                "validate_coordinates": True,
-                "maximum_validation_samples_per_file": (
-                    maximum_validation_samples_per_file
-                ),
-                "maximum_validation_frames_per_file": (
-                    maximum_validation_frames_per_file
-                ),
-                "validation_tolerance_m": 1e-4,
-                "ground_initial_support": True,
-                "overwrite_existing_motions": overwrite_existing_motions,
+                "motion_dataset_manifest": direct_manifest_path,
+                "eval_output_dir": eval_output_directory,
+                "tracked_motion_output_dir": tracked_motion_output_directory,
             }
-        jobs.append(job)
+        )
     return jobs, completed_chunk_indices
 
 
@@ -314,8 +399,9 @@ def main() -> None:
     }
     _atomic_json_dump(output_value, os.path.abspath(args.job_list_output))
     print(
-        f"Saved {len(jobs)} incomplete jobs to {os.path.abspath(args.job_list_output)}; "
-        f"skipped {len(completed_chunk_indices)} complete chunks",
+        f"Saved {len(jobs)} incomplete direct-NPZ jobs to "
+        f"{os.path.abspath(args.job_list_output)}; skipped "
+        f"{len(completed_chunk_indices)} complete chunks",
         flush=True,
     )
 
