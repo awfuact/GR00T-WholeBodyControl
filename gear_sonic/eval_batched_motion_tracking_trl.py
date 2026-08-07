@@ -76,10 +76,13 @@ except ImportError:
     )
     sys.exit(1)
 
-import filelock  # noqa: I001
+import copy  # noqa: I001
+import filelock
+import gc
 import json
 import shutil
 import subprocess
+from typing import Any
 
 sys.path.append(os.getcwd())
 import logging
@@ -102,15 +105,144 @@ from gear_sonic.utils import config_utils, obs_utils
 config_utils.register_rl_resolvers()
 
 
-def _configure_batched_motion_tracking_eval(config: omegaconf.OmegaConf) -> None:
-    """Validate the prepared dataset manifest and configure deterministic G1 evaluation."""
-    manifest_path = config.get("motion_dataset_manifest", None)
-    if manifest_path is None:
-        raise ValueError(
-            "eval_batched_motion_tracking_trl.py requires "
-            "++motion_dataset_manifest=<manifest.json>"
+def _atomic_json_dump(value: Any, output_path: str) -> None:
+    temporary_output_path = output_path + ".tmp"
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(temporary_output_path, "w", encoding="utf-8") as output_file:
+        json.dump(value, output_file, indent=2, ensure_ascii=False)
+    os.replace(temporary_output_path, output_path)
+
+
+def _load_motion_tracking_jobs(config: omegaconf.OmegaConf) -> list[dict[str, Any]]:
+    """Load either one legacy manifest job or an ordered multi-job sequence."""
+    job_list_path = config.get("motion_dataset_job_list", None)
+    if job_list_path is None:
+        manifest_path = config.get("motion_dataset_manifest", None)
+        if manifest_path is None:
+            raise ValueError(
+                "eval_batched_motion_tracking_trl.py requires either "
+                "++motion_dataset_manifest=<manifest.json> or "
+                "++motion_dataset_job_list=<jobs.json>"
+            )
+        eval_output_directory = os.path.abspath(
+            str(config.get("eval_output_dir", "eval_metrics"))
         )
-    manifest_path = os.path.abspath(str(manifest_path))
+        jobs = [
+            {
+                "motion_dataset_manifest": os.path.abspath(str(manifest_path)),
+                "eval_output_dir": eval_output_directory,
+                "tracked_motion_output_dir": os.path.abspath(
+                    str(
+                        config.get(
+                            "tracked_motion_output_dir",
+                            os.path.join(eval_output_directory, "tracked_motion_30fps"),
+                        )
+                    )
+                ),
+            }
+        ]
+    else:
+        job_list_path = os.path.abspath(str(job_list_path))
+        with open(job_list_path, encoding="utf-8") as job_list_file:
+            job_list = json.load(job_list_file)
+        if int(job_list.get("format_version", -1)) != 1:
+            raise ValueError(f"Unsupported motion tracking job-list format: {job_list_path}")
+        jobs = list(job_list["jobs"])
+
+    normalized_jobs: list[dict[str, Any]] = []
+    for job_index, job in enumerate(jobs):
+        missing_keys = sorted(
+            {
+                "motion_dataset_manifest",
+                "eval_output_dir",
+                "tracked_motion_output_dir",
+            }
+            - set(job)
+        )
+        if missing_keys:
+            raise KeyError(f"Motion tracking job {job_index} is missing keys: {missing_keys}")
+        normalized_job = dict(job)
+        for path_key in (
+            "motion_dataset_manifest",
+            "eval_output_dir",
+            "tracked_motion_output_dir",
+        ):
+            normalized_job[path_key] = os.path.abspath(str(normalized_job[path_key]))
+        normalized_jobs.append(normalized_job)
+    return normalized_jobs
+
+
+def _prepared_manifest_matches_job(job: dict[str, Any]) -> bool:
+    manifest_path = job["motion_dataset_manifest"]
+    if not os.path.isfile(manifest_path):
+        return False
+    with open(manifest_path, encoding="utf-8") as manifest_file:
+        manifest = json.load(manifest_file)
+    preparation_arguments = job.get("preparation", None)
+    if preparation_arguments is not None:
+        expected_dataset_root = os.path.abspath(str(preparation_arguments["dataset_root"]))
+        expected_output_root = os.path.abspath(str(preparation_arguments["output_root"]))
+        if os.path.abspath(str(manifest["dataset_root"])) != expected_dataset_root:
+            return False
+        if os.path.abspath(os.path.dirname(manifest_path)) != expected_output_root:
+            return False
+        if manifest["dataset_layout"] != preparation_arguments["dataset_layout"]:
+            return False
+    motion_records = manifest.get("motions", [])
+    if len(motion_records) != int(manifest.get("motion_count", -1)):
+        return False
+    return all(os.path.isfile(record["motion_pkl"]) for record in motion_records)
+
+
+def _prepare_motion_tracking_job(job: dict[str, Any]) -> None:
+    """Prepare one chunk once while all distributed ranks share a file lock."""
+    preparation_arguments = job.get("preparation", None)
+    if preparation_arguments is None:
+        if not os.path.isfile(job["motion_dataset_manifest"]):
+            raise FileNotFoundError(job["motion_dataset_manifest"])
+        return
+
+    manifest_directory = os.path.dirname(job["motion_dataset_manifest"])
+    preparation_marker_path = os.path.join(
+        manifest_directory, "motion_preparation_complete.json"
+    )
+    preparation_lock_path = os.path.join(manifest_directory, ".motion_preparation.lock")
+    os.makedirs(manifest_directory, exist_ok=True)
+    with filelock.FileLock(preparation_lock_path):
+        marker_matches = False
+        if os.path.isfile(preparation_marker_path):
+            with open(preparation_marker_path, encoding="utf-8") as marker_file:
+                marker = json.load(marker_file)
+            marker_matches = marker.get("preparation") == preparation_arguments
+        if marker_matches and os.path.isfile(job["motion_dataset_manifest"]):
+            return
+        if not _prepared_manifest_matches_job(job):
+            from gear_sonic.data_process.prepare_batched_g1_motion_lib import (
+                prepare_motion_lib,
+            )
+
+            generated_manifest_path = prepare_motion_lib(**preparation_arguments)
+            if os.path.abspath(generated_manifest_path) != job["motion_dataset_manifest"]:
+                raise ValueError(
+                    f"Preparation generated {generated_manifest_path}, expected "
+                    f"{job['motion_dataset_manifest']}"
+                )
+        _atomic_json_dump(
+            {
+                "format_version": 1,
+                "preparation": preparation_arguments,
+                "motion_dataset_manifest": job["motion_dataset_manifest"],
+            },
+            preparation_marker_path,
+        )
+
+
+def _load_and_validate_motion_manifest(
+    manifest_path: str,
+    *,
+    validate_motion_files: bool,
+) -> dict[str, Any]:
+    manifest_path = os.path.abspath(manifest_path)
     with open(manifest_path, encoding="utf-8") as file:
         manifest = json.load(file)
 
@@ -151,34 +283,52 @@ def _configure_batched_motion_tracking_eval(config: omegaconf.OmegaConf) -> None
             )
 
     motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
-    eval_output_directory = os.path.abspath(str(config.get("eval_output_dir", "eval_metrics")))
-    tracked_motion_output_directory = os.path.abspath(
-        str(
-            config.get(
-                "tracked_motion_output_dir",
-                os.path.join(eval_output_directory, "tracked_motion_30fps"),
+    if validate_motion_files:
+        actual_motion_keys: list[str] = []
+        for _, directory_names, file_names in os.walk(motion_lib_directory):
+            directory_names.sort()
+            file_names.sort()
+            actual_motion_keys.extend(
+                os.path.splitext(file_name)[0]
+                for file_name in file_names
+                if file_name.endswith(".pkl") and file_name != "metadata.pkl"
             )
-        )
+        actual_motion_keys.sort()
+        if actual_motion_keys != motion_keys:
+            missing_keys = sorted(set(motion_keys) - set(actual_motion_keys))
+            unexpected_keys = sorted(set(actual_motion_keys) - set(motion_keys))
+            raise ValueError(
+                "Prepared motion-lib files do not match the manifest: "
+                f"missing={missing_keys[:10]}, unexpected={unexpected_keys[:10]}"
+            )
+    return manifest
+
+
+def _configure_batched_motion_tracking_eval(
+    config: omegaconf.OmegaConf,
+    job: dict[str, Any],
+) -> dict[str, Any]:
+    """Configure simulator creation from the first prepared dataset job."""
+    manifest_path = job["motion_dataset_manifest"]
+    manifest = _load_and_validate_motion_manifest(
+        manifest_path,
+        validate_motion_files=True,
     )
-    actual_motion_keys: list[str] = []
-    for directory_path, directory_names, file_names in os.walk(motion_lib_directory):
-        directory_names.sort()
-        file_names.sort()
-        actual_motion_keys.extend(
-            os.path.splitext(file_name)[0]
-            for file_name in file_names
-            if file_name.endswith(".pkl") and file_name != "metadata.pkl"
-        )
-    actual_motion_keys.sort()
-    if actual_motion_keys != motion_keys:
-        missing_keys = sorted(set(motion_keys) - set(actual_motion_keys))
-        unexpected_keys = sorted(set(actual_motion_keys) - set(motion_keys))
-        raise ValueError(
-            "Prepared motion-lib files do not match the manifest: "
-            f"missing={missing_keys[:10]}, unexpected={unexpected_keys[:10]}"
-        )
+    motion_keys = list(manifest["motion_keys"])
+    motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
+    eval_output_directory = job["eval_output_dir"]
+    tracked_motion_output_directory = job["tracked_motion_output_dir"]
+    coordinate_validation = manifest.get("coordinate_validation", None)
+    maximum_fk_error_m = (
+        None
+        if coordinate_validation is None
+        else float(coordinate_validation["max_initial_frame_fk_body_position_error_m"])
+    )
 
     with omegaconf.open_dict(config):
+        config.motion_dataset_manifest = manifest_path
+        config.eval_output_dir = eval_output_directory
+        config.tracked_motion_output_dir = tracked_motion_output_directory
         motion_lib_config = config.manager_env.commands.motion.motion_lib_cfg
         motion_lib_config.motion_file = motion_lib_directory
         motion_lib_config.smpl_motion_file = "zeros"
@@ -195,6 +345,8 @@ def _configure_batched_motion_tracking_eval(config: omegaconf.OmegaConf) -> None
         batched_motion_eval_callback.motion_dataset_manifest_path = manifest_path
         batched_motion_eval_callback.tracked_motion_output_dir = tracked_motion_output_directory
         batched_motion_eval_callback.tracked_motion_target_fps = 30.0
+        # Frequency one makes the unchanged base callback call os._exit(0).
+        batched_motion_eval_callback.eval_frequency = 2
 
         full_rollout_tracking = bool(
             config.callbacks.im_eval.get("full_rollout_tracking", False)
@@ -212,6 +364,81 @@ def _configure_batched_motion_tracking_eval(config: omegaconf.OmegaConf) -> None
         f"max_coordinate_validation_error={maximum_fk_error_m}, "
         f"full_rollout_tracking={full_rollout_tracking}, "
         f"tracked_motion_output_dir={tracked_motion_output_directory}"
+    )
+    return manifest
+
+
+def _replace_environment_motion_library(
+    env: Any,
+    manifest: dict[str, Any],
+) -> None:
+    """Replace only MotionLib data while preserving the live Isaac scene and robots."""
+    previous_motion_library = env._motion_lib
+    motion_library_config = copy.deepcopy(previous_motion_library.m_cfg)
+    motion_library_config.motion_file = os.path.abspath(str(manifest["motion_lib_dir"]))
+    motion_library_config.smpl_motion_file = "zeros"
+    motion_library_config.filter_motion_keys = list(manifest["motion_keys"])
+    motion_library_config.num_load_jobs = 1
+    if motion_library_config.get("adaptive_sampling", None) is not None:
+        motion_library_config.adaptive_sampling.enable = False
+
+    replacement_motion_library = type(previous_motion_library)(
+        motion_library_config,
+        env.num_envs,
+        env.device,
+    )
+    env.motion_command.motion_lib = replacement_motion_library
+    env.motion_command.use_adaptive_sampling = replacement_motion_library.use_adaptive_sampling
+    env._motion_lib = replacement_motion_library
+    del previous_motion_library
+    gc.collect()
+    if str(env.device).startswith("cuda"):
+        import torch
+
+        torch.cuda.empty_cache()
+
+
+def _instantiate_batched_motion_callback_for_job(
+    config: omegaconf.OmegaConf,
+    job: dict[str, Any],
+) -> Any:
+    callback_config = copy.deepcopy(config.callbacks.im_eval)
+    with omegaconf.open_dict(callback_config):
+        callback_config.eval_only = True
+        callback_config.eval_frequency = 2
+        callback_config.output_dir = job["eval_output_dir"]
+        callback_config.log_keys = config.get("log_keys", None)
+        callback_config.motion_dataset_manifest_path = job["motion_dataset_manifest"]
+        callback_config.tracked_motion_output_dir = job["tracked_motion_output_dir"]
+    return utils.instantiate(callback_config)
+
+
+def _write_motion_tracking_job_completion_marker(
+    job: dict[str, Any],
+    manifest: dict[str, Any],
+    checkpoint_path: str,
+) -> None:
+    metrics_path = os.path.join(job["eval_output_dir"], "metrics_eval.json")
+    if not os.path.isfile(metrics_path):
+        raise FileNotFoundError(f"Completed evaluation did not write {metrics_path}")
+    completion_marker_path = os.path.join(
+        os.path.dirname(job["motion_dataset_manifest"]),
+        "..",
+        "motion_tracking_complete.json",
+    )
+    completion_marker_path = os.path.abspath(completion_marker_path)
+    _atomic_json_dump(
+        {
+            "format_version": 1,
+            "checkpoint": os.path.abspath(checkpoint_path),
+            "motion_dataset_manifest": job["motion_dataset_manifest"],
+            "motion_count": int(manifest["motion_count"]),
+            "condition_count": int(manifest["model_count"])
+            * int(manifest["condition_count"]),
+            "metrics_path": metrics_path,
+            "tracked_motion_output_dir": job["tracked_motion_output_dir"],
+        },
+        completion_marker_path,
     )
 
 
@@ -280,7 +507,15 @@ def main(override_config: omegaconf.OmegaConf):
     else:
         config = override_config
 
-    _configure_batched_motion_tracking_eval(config)
+    motion_tracking_jobs = _load_motion_tracking_jobs(config)
+    if not motion_tracking_jobs:
+        logger.info("All motion tracking jobs are already complete; simulator setup is skipped")
+        return
+    _prepare_motion_tracking_job(motion_tracking_jobs[0])
+    first_motion_tracking_manifest = _configure_batched_motion_tracking_eval(
+        config,
+        motion_tracking_jobs[0],
+    )
 
     meta_path = Path(config.experiment_dir) / "meta.yaml"
     if meta_path.exists():
@@ -733,25 +968,54 @@ def main(override_config: omegaconf.OmegaConf):
     eval_callbacks = config.get("eval_callbacks", [])
     if isinstance(eval_callbacks, str):
         eval_callbacks = [eval_callbacks]
+    if eval_callbacks != ["im_eval"]:
+        raise ValueError(
+            "Batched motion job sequences require exactly ++eval_callbacks=im_eval; "
+            f"received {eval_callbacks}"
+        )
 
-    callbacks = {}
-    for callback_name in eval_callbacks:
-        if callback_name == "im_eval":
-            with omegaconf.open_dict(config.callbacks.im_eval):
-                config.callbacks.im_eval.eval_only = True
-                config.callbacks.im_eval.eval_frequency = 1
-                config.callbacks.im_eval.output_dir = config.get("eval_output_dir", None)
-                config.callbacks.im_eval.log_keys = config.get("log_keys", None)
-        if callback_name not in config.callbacks:
-            raise ValueError(f"Callback {callback_name} not found")
-        callbacks[callback_name] = utils.instantiate(config.callbacks[callback_name])
+    callbacks: dict[str, Any] = {}
+    for job_index, motion_tracking_job in enumerate(motion_tracking_jobs):
+        if job_index == 0:
+            motion_tracking_manifest = first_motion_tracking_manifest
+        else:
+            _prepare_motion_tracking_job(motion_tracking_job)
+            accelerator.wait_for_everyone()
+            motion_tracking_manifest = _load_and_validate_motion_manifest(
+                motion_tracking_job["motion_dataset_manifest"],
+                validate_motion_files=False,
+            )
+            _replace_environment_motion_library(env, motion_tracking_manifest)
 
-    for callback_name, callback in callbacks.items():  # noqa: B007
-        if hasattr(callback, "model") and callback.model is None:
-            callback.model = model
-
-    for callback_name, callback in callbacks.items():  # noqa: B007
-        callback.on_step_end(args, state, None, env=env, model=model, accelerator=accelerator)
+        logger.info(
+            f"Running motion tracking job {job_index + 1}/{len(motion_tracking_jobs)}: "
+            f"manifest={motion_tracking_job['motion_dataset_manifest']}, "
+            f"motions={motion_tracking_manifest['motion_count']}"
+        )
+        callback = _instantiate_batched_motion_callback_for_job(
+            config,
+            motion_tracking_job,
+        )
+        callback.run_batched_motion_tracking_evaluation(
+            args=args,
+            env=env,
+            model=model,
+            accelerator=accelerator,
+        )
+        if accelerator.is_main_process:
+            _write_motion_tracking_job_completion_marker(
+                motion_tracking_job,
+                motion_tracking_manifest,
+                checkpoint_path,
+            )
+        accelerator.wait_for_everyone()
+        is_last_motion_tracking_job = job_index == len(motion_tracking_jobs) - 1
+        if config.get("run_eval_loop", True) and is_last_motion_tracking_job:
+            callbacks["im_eval"] = callback
+        else:
+            del callback
+        gc.collect()
+        torch.cuda.empty_cache()
 
     if config.get("run_eval_loop", True):
         env.set_is_evaluating(True)

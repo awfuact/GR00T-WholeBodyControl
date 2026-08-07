@@ -87,6 +87,37 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
                 )
         self.tracked_motion_export_error_log_path = ""
 
+    def run_batched_motion_tracking_evaluation(
+        self,
+        *,
+        args: Any,
+        env: Any,
+        model: Any,
+        accelerator: Any,
+    ) -> dict[str, Any]:
+        """Run one dataset job without triggering the base callback's process exit.
+
+        ``ImEvalCallback.evaluate_policy`` exits the process when ``eval_frequency``
+        is one. Batched job sequences call this method directly with a non-one
+        frequency so the same Isaac simulator can evaluate the next MotionLib.
+        """
+        if self.eval_frequency == 1:
+            raise ValueError(
+                "Repeated batched evaluation requires eval_frequency != 1 because the "
+                "base ImEvalCallback exits the process after frequency-one evaluation"
+            )
+        self.args = args
+        self.env = env
+        self.model = model
+        self.accelerator = accelerator
+        self.device = accelerator.device
+        self.model.eval()
+        if not hasattr(self.model.policy, "distribution"):
+            # SONIC's clear_rollout() unconditionally deletes this attribute. The
+            # inference path does not recreate it before a second evaluation job.
+            self.model.policy.distribution = None
+        return self.evaluate_policy()
+
     def save_metrics_eval(self, metrics_eval: dict[str, Any]) -> None:
         """Write the shared gathered metrics JSON once in distributed evaluation."""
         if self.accelerator.is_main_process:
