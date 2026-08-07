@@ -154,6 +154,15 @@ def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
         )
 
     motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
+    eval_output_directory = os.path.abspath(str(config.get("eval_output_dir", "eval_metrics")))
+    tracked_motion_output_directory = os.path.abspath(
+        str(
+            config.get(
+                "tracked_motion_output_dir",
+                os.path.join(eval_output_directory, "tracked_motion_30fps"),
+            )
+        )
+    )
     actual_motion_keys: list[str] = []
     for directory_path, directory_names, file_names in os.walk(motion_lib_directory):
         directory_names.sort()
@@ -181,6 +190,15 @@ def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
         if motion_lib_config.get("adaptive_sampling", None) is not None:
             motion_lib_config.adaptive_sampling.enable = False
 
+        internet_video_eval_callback = config.callbacks.im_eval
+        internet_video_eval_callback._target_ = (
+            "gear_sonic.trl.callbacks.internet_video_demo_tracking_motion_export_callback."
+            "InternetVideoDemoTrackingMotionExportCallback"
+        )
+        internet_video_eval_callback.internet_video_manifest_path = manifest_path
+        internet_video_eval_callback.tracked_motion_output_dir = tracked_motion_output_directory
+        internet_video_eval_callback.tracked_motion_target_fps = 30.0
+
         full_rollout_tracking = bool(
             config.callbacks.im_eval.get("full_rollout_tracking", False)
         )
@@ -195,7 +213,8 @@ def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
         f"motions={len(motion_keys)}, models={manifest['model_names']}, "
         f"conditions={len(manifest['condition_names'])}, "
         f"max_coordinate_validation_error={maximum_fk_error_m:.3e} m, "
-        f"full_rollout_tracking={full_rollout_tracking}"
+        f"full_rollout_tracking={full_rollout_tracking}, "
+        f"tracked_motion_output_dir={tracked_motion_output_directory}"
     )
 
 

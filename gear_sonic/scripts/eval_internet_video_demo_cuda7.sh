@@ -10,6 +10,7 @@ MANIFEST_JSON="${MANIFEST_JSON:-${MOTION_CACHE_ROOT}/manifest.json}"
 EVAL_OUTPUT_DIR="${EVAL_OUTPUT_DIR:-${OUTPUT_ROOT}/metrics}"
 METRICS_JSON="${METRICS_JSON:-${EVAL_OUTPUT_DIR}/metrics_eval.json}"
 FIGURE_OUTPUT_DIR="${FIGURE_OUTPUT_DIR:-${OUTPUT_ROOT}/figures}"
+TRACKED_MOTION_OUTPUT_DIR="${TRACKED_MOTION_OUTPUT_DIR:-${OUTPUT_ROOT}/tracked_motion_30fps}"
 
 CHECKPOINT="${CHECKPOINT:-/mnt/ddn/hongjie/humanoid/logs_sonic/logs_rl/humanoid_recon/manager/universal_token/all_modes/sonic_release_plan_c_actor_global_sonic_plan_c_from_plan_b_20k_full_data_8gpu-20260716_143240/model_step_200000.pt}"
 CUDA_DEVICE="${CUDA_DEVICE:-7}"
@@ -50,6 +51,7 @@ if [[ "${RUN_EVAL}" == "1" ]]; then
         ++num_envs="${NUM_ENVS}" \
         ++callbacks.im_eval.full_rollout_tracking=True \
         ++internet_video_manifest="${MANIFEST_JSON}" \
+        ++tracked_motion_output_dir="${TRACKED_MOTION_OUTPUT_DIR}" \
         "+manager_env/terminations=tracking/full_rollout" \
         ++eval_output_dir="${EVAL_OUTPUT_DIR}"
 fi
