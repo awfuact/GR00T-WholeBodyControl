@@ -102,35 +102,32 @@ from gear_sonic.utils import config_utils, obs_utils
 config_utils.register_rl_resolvers()
 
 
-def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
+def _configure_batched_motion_tracking_eval(config: omegaconf.OmegaConf) -> None:
     """Validate the prepared dataset manifest and configure deterministic G1 evaluation."""
-    manifest_path = config.get("internet_video_manifest", None)
+    manifest_path = config.get("motion_dataset_manifest", None)
     if manifest_path is None:
         raise ValueError(
-            "eval_internet_video_demo_trl.py requires ++internet_video_manifest=<manifest.json>"
+            "eval_batched_motion_tracking_trl.py requires "
+            "++motion_dataset_manifest=<manifest.json>"
         )
     manifest_path = os.path.abspath(str(manifest_path))
     with open(manifest_path, encoding="utf-8") as file:
         manifest = json.load(file)
 
-    expected_model_count = 3
-    expected_condition_count = 17
-    expected_samples_per_condition = 128
-    expected_motion_count = (
-        expected_model_count * expected_condition_count * expected_samples_per_condition
-    )
-    actual_grid = (
-        int(manifest["model_count"]),
-        int(manifest["condition_count"]),
-        int(manifest["samples_per_condition"]),
-    )
-    expected_grid = (
-        expected_model_count,
-        expected_condition_count,
-        expected_samples_per_condition,
-    )
-    if actual_grid != expected_grid:
-        raise ValueError(f"Unexpected internet-video grid {actual_grid}; expected {expected_grid}")
+    model_count = int(manifest["model_count"])
+    condition_count = int(manifest["condition_count"])
+    samples_per_condition = int(manifest["samples_per_condition"])
+    if model_count <= 0 or condition_count <= 0 or samples_per_condition <= 0:
+        raise ValueError(
+            "Manifest grid dimensions must be positive: "
+            f"models={model_count}, conditions={condition_count}, "
+            f"samples_per_condition={samples_per_condition}"
+        )
+    if len(manifest["model_names"]) != model_count:
+        raise ValueError("Manifest model_names length does not match model_count")
+    if len(manifest["condition_names"]) != condition_count:
+        raise ValueError("Manifest condition_names length does not match condition_count")
+    expected_motion_count = model_count * condition_count * samples_per_condition
 
     motion_keys = list(manifest["motion_keys"])
     if motion_keys != sorted(motion_keys):
@@ -141,17 +138,17 @@ def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
         )
 
     coordinate_validation = manifest.get("coordinate_validation", None)
-    if coordinate_validation is None:
-        raise ValueError("Manifest has no coordinate_validation result")
-    validation_tolerance_m = float(coordinate_validation["validation_tolerance_m"])
-    maximum_fk_error_m = float(
-        coordinate_validation["max_initial_frame_fk_body_position_error_m"]
-    )
-    if maximum_fk_error_m > validation_tolerance_m:
-        raise ValueError(
-            f"Coordinate validation error {maximum_fk_error_m} m exceeds "
-            f"tolerance {validation_tolerance_m} m"
+    maximum_fk_error_m = None
+    if coordinate_validation is not None:
+        validation_tolerance_m = float(coordinate_validation["validation_tolerance_m"])
+        maximum_fk_error_m = float(
+            coordinate_validation["max_initial_frame_fk_body_position_error_m"]
         )
+        if maximum_fk_error_m > validation_tolerance_m:
+            raise ValueError(
+                f"Coordinate validation error {maximum_fk_error_m} m exceeds "
+                f"tolerance {validation_tolerance_m} m"
+            )
 
     motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
     eval_output_directory = os.path.abspath(str(config.get("eval_output_dir", "eval_metrics")))
@@ -190,14 +187,14 @@ def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
         if motion_lib_config.get("adaptive_sampling", None) is not None:
             motion_lib_config.adaptive_sampling.enable = False
 
-        internet_video_eval_callback = config.callbacks.im_eval
-        internet_video_eval_callback._target_ = (
-            "gear_sonic.trl.callbacks.internet_video_demo_tracking_motion_export_callback."
-            "InternetVideoDemoTrackingMotionExportCallback"
+        batched_motion_eval_callback = config.callbacks.im_eval
+        batched_motion_eval_callback._target_ = (
+            "gear_sonic.trl.callbacks.batched_motion_tracking_export_callback."
+            "BatchedMotionTrackingExportCallback"
         )
-        internet_video_eval_callback.internet_video_manifest_path = manifest_path
-        internet_video_eval_callback.tracked_motion_output_dir = tracked_motion_output_directory
-        internet_video_eval_callback.tracked_motion_target_fps = 30.0
+        batched_motion_eval_callback.motion_dataset_manifest_path = manifest_path
+        batched_motion_eval_callback.tracked_motion_output_dir = tracked_motion_output_directory
+        batched_motion_eval_callback.tracked_motion_target_fps = 30.0
 
         full_rollout_tracking = bool(
             config.callbacks.im_eval.get("full_rollout_tracking", False)
@@ -209,10 +206,10 @@ def _configure_internet_video_demo_eval(config: omegaconf.OmegaConf) -> None:
                     termination_config.pop(termination_name)
 
     logger.info(
-        "Configured internet-video evaluation: "
+        "Configured batched motion evaluation: "
         f"motions={len(motion_keys)}, models={manifest['model_names']}, "
         f"conditions={len(manifest['condition_names'])}, "
-        f"max_coordinate_validation_error={maximum_fk_error_m:.3e} m, "
+        f"max_coordinate_validation_error={maximum_fk_error_m}, "
         f"full_rollout_tracking={full_rollout_tracking}, "
         f"tracked_motion_output_dir={tracked_motion_output_directory}"
     )
@@ -283,7 +280,7 @@ def main(override_config: omegaconf.OmegaConf):
     else:
         config = override_config
 
-    _configure_internet_video_demo_eval(config)
+    _configure_batched_motion_tracking_eval(config)
 
     meta_path = Path(config.experiment_dir) / "meta.yaml"
     if meta_path.exists():

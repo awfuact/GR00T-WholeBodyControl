@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert batched internet-video G1 samples into SONIC motion-lib files."""
+"""Convert a model/condition grid of batched G1 samples into SONIC motion-lib files."""
 
 from __future__ import annotations
 
@@ -16,15 +16,6 @@ import torch
 
 from gear_sonic.data_process.convert_soma_csv_to_motion_lib import DOF_AXIS, MJ_TO_IL
 
-
-DEFAULT_DATASET_ROOT = "/mnt/ddn/shared/datasets/humanoid/internet_video_demo"
-DEFAULT_OUTPUT_ROOT = (
-    "/mnt/ddn/hongjie/humanoid/logs_sonic/internet_video_demo_plan_c_200k/motion_lib_cache"
-)
-
-EXPECTED_MODEL_COUNT = 3
-EXPECTED_CONDITION_COUNT = 17
-EXPECTED_SAMPLES_PER_CONDITION = 128
 
 # MuJoCo body indices for the two ankle-roll links. Each foot has four spherical
 # contact geoms whose local centers/radius are defined in g1_29dof_rev_1_0.xml.
@@ -100,24 +91,18 @@ def _find_condition_npz(condition_directory: str) -> str:
 
 
 def discover_source_files(dataset_root: str) -> tuple[list[str], list[str], list[dict[str, str]]]:
-    """Discover the fixed model/condition grid in deterministic order."""
+    """Discover a model/condition grid in deterministic order."""
     model_names = _sorted_subdirectory_names(dataset_root)
-    if len(model_names) != EXPECTED_MODEL_COUNT:
-        raise ValueError(
-            f"Expected {EXPECTED_MODEL_COUNT} model directories, found {len(model_names)}: "
-            f"{model_names}"
-        )
+    if not model_names:
+        raise ValueError(f"No model directories found in {dataset_root}")
 
     condition_names_by_model: dict[str, list[str]] = {}
     source_files: list[dict[str, str]] = []
     for model_name in model_names:
         model_directory = os.path.join(dataset_root, model_name)
         condition_names = _sorted_subdirectory_names(model_directory)
-        if len(condition_names) != EXPECTED_CONDITION_COUNT:
-            raise ValueError(
-                f"Expected {EXPECTED_CONDITION_COUNT} conditions for {model_name}, "
-                f"found {len(condition_names)}"
-            )
+        if not condition_names:
+            raise ValueError(f"No condition directories found for model {model_name}")
         condition_names_by_model[model_name] = condition_names
         for condition_name in condition_names:
             condition_directory = os.path.join(model_directory, condition_name)
@@ -165,11 +150,8 @@ def _validate_npz_shapes(npz_data: Any, npz_path: str) -> tuple[int, int, float]
     fps = float(npz_data["fps"].item())
     if sample_axis != 0:
         raise ValueError(f"Expected sample_axis=0 in {npz_path}, found {sample_axis}")
-    if num_samples != EXPECTED_SAMPLES_PER_CONDITION:
-        raise ValueError(
-            f"Expected {EXPECTED_SAMPLES_PER_CONDITION} samples in {npz_path}, "
-            f"found {num_samples}"
-        )
+    if num_samples <= 0:
+        raise ValueError(f"Expected at least one sample in {npz_path}, found {num_samples}")
     if joint_pos.ndim != 3 or joint_pos.shape[0] != num_samples or joint_pos.shape[2] != 29:
         raise ValueError(f"Unexpected joint_pos shape in {npz_path}: {joint_pos.shape}")
 
@@ -336,7 +318,7 @@ def validate_coordinate_convention(
     mean_root_body_error_m = root_body_error_sum / root_body_position_count
     if global_max_initial_frame_error_m > tolerance_m:
         raise ValueError(
-            "Internet-video coordinate validation failed: "
+            "Batched G1 coordinate validation failed: "
             f"max initial-frame FK body-position error "
             f"{global_max_initial_frame_error_m:.8f} m exceeds "
             f"tolerance {tolerance_m:.8f} m"
@@ -503,6 +485,7 @@ def prepare_motion_lib(
     motion_records: list[dict[str, Any]] = []
     applied_root_z_offsets_m: list[float] = []
     failed_motion_count = 0
+    samples_per_condition: int | None = None
     with open(error_log_path, "a", encoding="utf-8", buffering=1) as error_log:
         for source_file in source_files:
             model_name = source_file["model_name"]
@@ -519,6 +502,13 @@ def prepare_motion_lib(
             try:
                 with np.load(npz_path, allow_pickle=False) as npz_data:
                     num_samples, num_frames, fps = _validate_npz_shapes(npz_data, npz_path)
+                    if samples_per_condition is None:
+                        samples_per_condition = num_samples
+                    elif num_samples != samples_per_condition:
+                        raise ValueError(
+                            f"Expected {samples_per_condition} samples per condition, but "
+                            f"{npz_path} contains {num_samples}"
+                        )
                     joint_pos = npz_data["joint_pos"]  # (S, T, 29) float32, IsaacLab order
                     root_pos_w = npz_data["root_pos_w"]  # (S, T, 3) float32, meters
                     root_quat_wxyz = npz_data["root_quat_w"]  # (S, T, 4) float32, wxyz
@@ -577,15 +567,15 @@ def prepare_motion_lib(
                             error_log.write("\n")
                             error_log.flush()
             except Exception:
-                failed_motion_count += EXPECTED_SAMPLES_PER_CONDITION
+                failed_motion_count += samples_per_condition or 1
                 error_log.write(f"FAILED SOURCE {model_name}/{condition_name}: {npz_path}\n")
                 error_log.write(traceback.format_exc())
                 error_log.write("\n")
                 error_log.flush()
 
-    expected_motion_count = (
-        EXPECTED_MODEL_COUNT * EXPECTED_CONDITION_COUNT * EXPECTED_SAMPLES_PER_CONDITION
-    )
+    if samples_per_condition is None:
+        raise RuntimeError(f"No valid condition files were found. See {error_log_path}")
+    expected_motion_count = len(model_names) * len(condition_names) * samples_per_condition
     motion_records.sort(key=lambda record: record["motion_key"])
     if failed_motion_count > 0 or len(motion_records) != expected_motion_count:
         raise RuntimeError(
@@ -605,7 +595,7 @@ def prepare_motion_lib(
         "condition_names": condition_names,
         "model_count": len(model_names),
         "condition_count": len(condition_names),
-        "samples_per_condition": EXPECTED_SAMPLES_PER_CONDITION,
+        "samples_per_condition": samples_per_condition,
         "motion_count": len(motion_records),
         "motion_keys": motion_keys,
         "motions": motion_records,
@@ -642,8 +632,8 @@ def prepare_motion_lib(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset-root", default=DEFAULT_DATASET_ROOT)
-    parser.add_argument("--output-root", default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--dataset-root", required=True)
+    parser.add_argument("--output-root", required=True)
     parser.add_argument("--skip-coordinate-validation", action="store_true")
     parser.add_argument("--maximum-validation-samples-per-file", type=int, default=128)
     parser.add_argument("--maximum-validation-frames-per-file", type=int, default=32)

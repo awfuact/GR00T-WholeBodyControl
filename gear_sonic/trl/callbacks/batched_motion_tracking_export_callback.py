@@ -1,4 +1,4 @@
-"""Internet-video evaluation callback with per-condition tracked-motion export."""
+"""Batched motion evaluation callback with per-condition tracked-motion export."""
 
 from __future__ import annotations
 
@@ -16,58 +16,97 @@ from gear_sonic.data_process.resample_g1_tracked_motion_fields_at_explicit_times
 from gear_sonic.trl.callbacks.im_eval_callback import ImEvalCallback
 
 
-EXPORTED_TRACKED_MOTION_FIELD_NAMES = (
+TRACKED_MOTION_TRAJECTORY_FIELD_NAMES = (
     "joint_pos",
     "root_pos_w",
     "root_quat_w",
     "body_pos_w",
 )
+EXPORTED_TRACKED_MOTION_FIELD_NAMES = (*TRACKED_MOTION_TRAJECTORY_FIELD_NAMES, "is_success")
 
 
-class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
+class BatchedMotionTrackingExportCallback(ImEvalCallback):
     """Run the standard imitation evaluation and export tracked G1 states at 30 Hz.
 
-    The SONIC callback remains unchanged. This internet-video-specific subclass only hooks
+    The SONIC callback remains unchanged. This dataset-specific subclass only hooks
     state collection around its rollout and delegates all metric computation to the parent.
     """
 
     def __init__(
         self,
-        internet_video_manifest_path: str,
+        motion_dataset_manifest_path: str,
         tracked_motion_output_dir: str,
         tracked_motion_target_fps: float = 30.0,
         **im_eval_callback_arguments: Any,
     ) -> None:
         super().__init__(**im_eval_callback_arguments)
-        self.internet_video_manifest_path = os.path.abspath(internet_video_manifest_path)
+        self.motion_dataset_manifest_path = os.path.abspath(motion_dataset_manifest_path)
         self.tracked_motion_output_dir = os.path.abspath(tracked_motion_output_dir)
         self.tracked_motion_target_fps = float(tracked_motion_target_fps)
         if self.tracked_motion_target_fps <= 0.0:
             raise ValueError("tracked_motion_target_fps must be positive")
 
-        with open(self.internet_video_manifest_path, encoding="utf-8") as manifest_file:
-            self.internet_video_manifest = json.load(manifest_file)
-        self.internet_video_motion_records: list[dict[str, Any]] = self.internet_video_manifest[
+        with open(self.motion_dataset_manifest_path, encoding="utf-8") as manifest_file:
+            self.motion_dataset_manifest = json.load(manifest_file)
+        self.motion_dataset_records: list[dict[str, Any]] = self.motion_dataset_manifest[
             "motions"
         ]
-        manifest_motion_keys = self.internet_video_manifest["motion_keys"]
-        record_motion_keys = [record["motion_key"] for record in self.internet_video_motion_records]
+        manifest_motion_keys = self.motion_dataset_manifest["motion_keys"]
+        record_motion_keys = [record["motion_key"] for record in self.motion_dataset_records]
         if record_motion_keys != manifest_motion_keys:
             raise ValueError("Manifest motions and motion_keys are not in the same order")
 
-        self.expected_condition_count = int(self.internet_video_manifest["model_count"]) * int(
-            self.internet_video_manifest["condition_count"]
+        self.expected_condition_count = int(self.motion_dataset_manifest["model_count"]) * int(
+            self.motion_dataset_manifest["condition_count"]
         )
         self.expected_samples_per_condition = int(
-            self.internet_video_manifest["samples_per_condition"]
+            self.motion_dataset_manifest["samples_per_condition"]
         )
-        self.tracked_motion_export_error_log_path = os.path.join(
-            self.tracked_motion_output_dir, "tracking_motion_export_errors.log"
-        )
+        condition_sample_offsets: dict[tuple[str, int, str], list[int]] = {}
+        for record in self.motion_dataset_records:
+            condition_identity = (
+                record["model_name"],
+                int(record["condition_index"]),
+                record["condition_name"],
+            )
+            condition_sample_offsets.setdefault(condition_identity, []).append(
+                int(record["sample_offset"])
+            )
+        self.expected_condition_identities = set(condition_sample_offsets)
+        if len(self.expected_condition_identities) != self.expected_condition_count:
+            raise ValueError(
+                f"Manifest contains {len(self.expected_condition_identities)} unique conditions; "
+                f"expected {self.expected_condition_count}"
+            )
+        for condition_identity, sample_offsets in condition_sample_offsets.items():
+            sorted_sample_offsets = sorted(sample_offsets)
+            if sorted_sample_offsets != list(range(self.expected_samples_per_condition)):
+                raise ValueError(
+                    f"Condition {condition_identity} has unexpected sample offsets: "
+                    f"{sorted_sample_offsets}"
+                )
+        self.tracked_motion_export_error_log_path = ""
+
+    def save_metrics_eval(self, metrics_eval: dict[str, Any]) -> None:
+        """Write the shared gathered metrics JSON once in distributed evaluation."""
+        if self.accelerator.is_main_process:
+            super().save_metrics_eval(metrics_eval)
+        self.accelerator.wait_for_everyone()
 
     def _pre_evaluate_policy(self, reset_env: bool = True) -> None:
         super()._pre_evaluate_policy(reset_env=reset_env)
+        if self.env.num_envs % self.expected_samples_per_condition != 0:
+            raise ValueError(
+                f"num_envs={self.env.num_envs} must be divisible by "
+                f"samples_per_condition={self.expected_samples_per_condition}. This keeps each "
+                "condition on exactly one distributed rank and prevents concurrent NPZ writes."
+            )
         os.makedirs(self.tracked_motion_output_dir, exist_ok=True)
+        process_index = int(self.accelerator.process_index)
+        self.tracked_motion_export_error_log_path = os.path.join(
+            self.tracked_motion_output_dir,
+            f"tracking_motion_export_errors_rank_{process_index:03d}.log",
+        )
         with open(self.tracked_motion_export_error_log_path, "w", encoding="utf-8"):
             pass
 
@@ -76,8 +115,9 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         self._current_export_batch_global_motion_indices = torch.empty(0, dtype=torch.long)
         self._current_export_batch_motion_num_steps = torch.empty(0, dtype=torch.long)
         self._current_export_batch_motion_fps = torch.empty(0, dtype=torch.float64)
+        self._current_export_batch_terminated = torch.empty(0, dtype=torch.bool)
         self._current_export_batch_frames: dict[str, list[torch.Tensor]] = {
-            field_name: [] for field_name in EXPORTED_TRACKED_MOTION_FIELD_NAMES
+            field_name: [] for field_name in TRACKED_MOTION_TRAJECTORY_FIELD_NAMES
         }
         self._pending_condition_segments: dict[
             tuple[str, int, str], dict[str, Any]
@@ -89,14 +129,46 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
     def _pre_eval_env_step(self, actor_state: dict) -> dict:
         if not self._current_export_batch_has_initial_state:
             self._begin_current_tracking_motion_export_batch()
-            self._append_current_simulator_state_to_export_batch()
+            if self._current_export_batch_valid_environment_count > 0:
+                self._append_current_simulator_state_to_export_batch()
             self._current_export_batch_has_initial_state = True
         return super()._pre_eval_env_step(actor_state)
 
     def env_step(self, actor_state: dict) -> dict:
         actor_state = super().env_step(actor_state)
-        self._append_current_simulator_state_to_export_batch()
+        if self._current_export_batch_valid_environment_count > 0:
+            if not self.full_rollout_tracking:
+                died_before_timeout = actor_state["dones"].bool().clone()
+                died_before_timeout[actor_state["extras"]["time_outs"].bool()] = False
+                # (num_envs,) bool cuda, true through the reference motion's timeout step
+                motion_is_active = self.curr_steps <= (
+                    self.env._motion_lib.get_motion_num_steps(self.env.motion_ids) - 1
+                )
+                newly_terminated = torch.logical_and(
+                    died_before_timeout, motion_is_active
+                )  # (num_envs,) bool cuda
+                valid_environment_count = self._current_export_batch_valid_environment_count
+                self._current_export_batch_terminated |= (
+                    newly_terminated[:valid_environment_count].detach().cpu()
+                )
+            self._append_current_simulator_state_to_export_batch()
         return actor_state
+
+    def _compute_full_rollout_tracking_failure(self) -> torch.Tensor:
+        tracking_failure = super()._compute_full_rollout_tracking_failure()
+        valid_environment_count = self._current_export_batch_valid_environment_count
+        if valid_environment_count > 0:
+            # (num_envs,) bool cuda, matches the active-frame mask used by ImEvalCallback
+            motion_is_active = self.curr_steps <= (
+                self.env._motion_lib.get_motion_num_steps(self.env.motion_ids) - 1
+            )
+            newly_failed = torch.logical_and(
+                tracking_failure, motion_is_active
+            )  # (num_envs,) bool cuda
+            self._current_export_batch_terminated |= (
+                newly_failed[:valid_environment_count].detach().cpu()
+            )
+        return tracking_failure
 
     def _post_eval_env_step(self, actor_state: dict) -> dict:
         previous_evaluation_loop_index = self.env_eval_loop_idx
@@ -112,12 +184,15 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
 
     def _begin_current_tracking_motion_export_batch(self) -> None:
         batch_start_motion_index = int(self.env.start_idx)
-        remaining_motion_count = len(self.internet_video_motion_records) - batch_start_motion_index
+        remaining_motion_count = len(self.motion_dataset_records) - batch_start_motion_index
         valid_environment_count = min(self.env.num_envs, max(remaining_motion_count, 0))
-        if valid_environment_count <= 0:
-            raise ValueError(
-                f"No motions remain for export at batch start index {batch_start_motion_index}"
-            )
+        self._current_export_batch_valid_environment_count = valid_environment_count
+        if valid_environment_count == 0:
+            self._current_export_batch_global_motion_indices = torch.empty(0, dtype=torch.long)
+            self._current_export_batch_motion_num_steps = torch.empty(0, dtype=torch.long)
+            self._current_export_batch_motion_fps = torch.empty(0, dtype=torch.float64)
+            self._current_export_batch_terminated = torch.empty(0, dtype=torch.bool)
+            return
 
         # (N_valid,) int64 cuda, indices into the currently loaded MotionLib batch
         current_motion_ids = self.env.motion_ids[:valid_environment_count]
@@ -151,11 +226,24 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         if not bool(torch.all(motion_fps == motion_fps[0])):
             raise ValueError("A tracking export batch contains more than one MotionLib FPS")
 
+        # (N_valid,) int64 CPU, global indices selected when this MotionLib batch was loaded
+        loaded_global_motion_indices = (
+            self.env._motion_lib._curr_motion_ids[current_motion_ids]
+            .detach()
+            .cpu()
+            .to(torch.long)
+        )
+        if not torch.equal(loaded_global_motion_indices, global_motion_indices):
+            raise ValueError(
+                "Loaded MotionLib global indices do not match the rank assignment: "
+                f"loaded={loaded_global_motion_indices[:10].tolist()}, "
+                f"expected={global_motion_indices[:10].tolist()}"
+            )
         loaded_motion_keys = self.env._motion_lib._motion_data_keys[
-            current_motion_ids.detach().cpu().numpy()
+            loaded_global_motion_indices.numpy()
         ].tolist()
         expected_motion_keys = [
-            self.internet_video_motion_records[global_motion_index]["motion_key"]
+            self.motion_dataset_records[global_motion_index]["motion_key"]
             for global_motion_index in global_motion_indices.tolist()
         ]
         if loaded_motion_keys != expected_motion_keys:
@@ -164,10 +252,12 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
                 f"loaded={loaded_motion_keys[:3]}, expected={expected_motion_keys[:3]}"
             )
 
-        self._current_export_batch_valid_environment_count = valid_environment_count
         self._current_export_batch_global_motion_indices = global_motion_indices
         self._current_export_batch_motion_num_steps = motion_num_steps
         self._current_export_batch_motion_fps = motion_fps
+        self._current_export_batch_terminated = torch.zeros(
+            valid_environment_count, dtype=torch.bool
+        )  # (N_valid,) bool CPU
 
     def _append_current_simulator_state_to_export_batch(self) -> None:
         valid_environment_count = self._current_export_batch_valid_environment_count
@@ -206,6 +296,8 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         self._current_export_batch_frames["body_pos_w"].append(body_pos_w)
 
     def _resample_and_accumulate_current_tracking_motion_export_batch(self) -> None:
+        if self._current_export_batch_valid_environment_count == 0:
+            return
         recorded_frame_count = len(self._current_export_batch_frames["joint_pos"])
         maximum_required_frame_count = int(self._current_export_batch_motion_num_steps.max().item())
         if recorded_frame_count < maximum_required_frame_count:
@@ -218,7 +310,7 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         for local_environment_index, global_motion_index in enumerate(
             self._current_export_batch_global_motion_indices.tolist()
         ):
-            motion_record = self.internet_video_motion_records[global_motion_index]
+            motion_record = self.motion_dataset_records[global_motion_index]
             condition_identity = (
                 motion_record["model_name"],
                 int(motion_record["condition_index"]),
@@ -262,11 +354,14 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
             local_environment_index_tensor
         ]  # (S_segment,) int64 CPU
         segment_motion_records = [
-            self.internet_video_motion_records[global_motion_index]
+            self.motion_dataset_records[global_motion_index]
             for global_motion_index in segment_global_motion_indices.tolist()
         ]
 
         segment_sample_offsets = [int(record["sample_offset"]) for record in segment_motion_records]
+        segment_is_success = ~self._current_export_batch_terminated[
+            local_environment_index_tensor
+        ]  # (S_segment,) bool CPU
         segment_motion_num_steps = self._current_export_batch_motion_num_steps[
             local_environment_index_tensor
         ]  # (S_segment,) int64 CPU
@@ -289,17 +384,16 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
             )
         source_tracking_fps = float(unique_motion_fps.item())
 
-        target_frame_counts = {int(record["num_frames"]) for record in segment_motion_records}
-        target_fps_values = {float(record["fps"]) for record in segment_motion_records}
-        if len(target_frame_counts) != 1 or len(target_fps_values) != 1:
+        original_frame_counts = {int(record["num_frames"]) for record in segment_motion_records}
+        original_fps_values = {float(record["fps"]) for record in segment_motion_records}
+        if len(original_frame_counts) != 1 or len(original_fps_values) != 1:
             raise ValueError(f"Condition segment {condition_identity} has inconsistent source metadata")
-        target_frame_count = target_frame_counts.pop()
-        manifest_target_fps = target_fps_values.pop()
-        if not np.isclose(manifest_target_fps, self.tracked_motion_target_fps):
-            raise ValueError(
-                f"Manifest FPS {manifest_target_fps} does not match requested export FPS "
-                f"{self.tracked_motion_target_fps} for {condition_identity}"
-            )
+        original_frame_count = original_frame_counts.pop()
+        original_fps = original_fps_values.pop()
+        original_duration_seconds = (original_frame_count - 1) / original_fps
+        target_frame_count = (
+            int(np.floor(original_duration_seconds * self.tracked_motion_target_fps + 1e-9)) + 1
+        )
 
         # (S_segment, T_source, 29) float32 CPU, radians
         joint_pos = torch.stack(
@@ -378,6 +472,7 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
             condition_identity=condition_identity,
             segment_sample_offsets=segment_sample_offsets,
             resampled_segment_fields=resampled_segment_fields,
+            segment_is_success=segment_is_success,
         )
 
     def _accumulate_resampled_condition_segment(
@@ -385,17 +480,24 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         condition_identity: tuple[str, int, str],
         segment_sample_offsets: list[int],
         resampled_segment_fields: dict[str, torch.Tensor],
+        segment_is_success: torch.Tensor,
     ) -> None:
         pending_condition = self._pending_condition_segments.setdefault(
             condition_identity,
             {
                 "sample_offsets": [],
-                "fields": {field_name: [] for field_name in EXPORTED_TRACKED_MOTION_FIELD_NAMES},
+                "trajectory_fields": {
+                    field_name: [] for field_name in TRACKED_MOTION_TRAJECTORY_FIELD_NAMES
+                },
+                "is_success": [],
             },
         )
         pending_condition["sample_offsets"].extend(segment_sample_offsets)
-        for field_name in EXPORTED_TRACKED_MOTION_FIELD_NAMES:
-            pending_condition["fields"][field_name].append(resampled_segment_fields[field_name])
+        for field_name in TRACKED_MOTION_TRAJECTORY_FIELD_NAMES:
+            pending_condition["trajectory_fields"][field_name].append(
+                resampled_segment_fields[field_name]
+            )
+        pending_condition["is_success"].append(segment_is_success)
 
         accumulated_sample_count = len(pending_condition["sample_offsets"])
         if accumulated_sample_count > self.expected_samples_per_condition:
@@ -406,7 +508,7 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         if accumulated_sample_count < self.expected_samples_per_condition:
             return
 
-        # (128,) int64 CPU, positions restoring the source NPZ sample-axis order
+        # (S_condition,) int64 CPU, positions restoring the source NPZ sample-axis order
         sorted_sample_positions = torch.argsort(
             torch.tensor(pending_condition["sample_offsets"], dtype=torch.long)
         )
@@ -421,12 +523,19 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
             )
 
         condition_arrays: dict[str, np.ndarray] = {}
-        for field_name in EXPORTED_TRACKED_MOTION_FIELD_NAMES:
-            # (128, T_target, ...) float32 CPU
-            concatenated_field = torch.cat(pending_condition["fields"][field_name], dim=0)
+        for field_name in TRACKED_MOTION_TRAJECTORY_FIELD_NAMES:
+            # (S_condition, T_target, ...) float32 CPU
+            concatenated_field = torch.cat(
+                pending_condition["trajectory_fields"][field_name], dim=0
+            )
             condition_arrays[field_name] = (
                 concatenated_field.index_select(0, sorted_sample_positions).numpy()
             )
+        # (S_condition,) bool CPU
+        concatenated_is_success = torch.cat(pending_condition["is_success"], dim=0)
+        condition_arrays["is_success"] = concatenated_is_success.index_select(
+            0, sorted_sample_positions
+        ).numpy()
         self._save_one_condition_tracking_motion_file(condition_identity, condition_arrays)
         self._exported_condition_identities.add(condition_identity)
         del self._pending_condition_segments[condition_identity]
@@ -436,13 +545,9 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         condition_identity: tuple[str, int, str],
         condition_arrays: dict[str, np.ndarray],
     ) -> None:
-        model_name, condition_index, condition_name = condition_identity
-        model_output_directory = os.path.join(self.tracked_motion_output_dir, model_name)
+        output_path = self._get_condition_tracking_motion_output_path(condition_identity)
+        model_output_directory = os.path.dirname(output_path)
         os.makedirs(model_output_directory, exist_ok=True)
-        output_file_name = (
-            f"condition_{condition_index:03d}__{condition_name}__tracked_30fps.npz"
-        )
-        output_path = os.path.join(model_output_directory, output_file_name)
         temporary_output_path = output_path + ".tmp.npz"
         np.savez_compressed(
             temporary_output_path,
@@ -450,6 +555,7 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
             root_pos_w=condition_arrays["root_pos_w"],
             root_quat_w=condition_arrays["root_quat_w"],
             body_pos_w=condition_arrays["body_pos_w"],
+            is_success=condition_arrays["is_success"],
         )
         with np.load(temporary_output_path, allow_pickle=False) as saved_motion:
             if tuple(saved_motion.files) != EXPORTED_TRACKED_MOTION_FIELD_NAMES:
@@ -460,9 +566,21 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         os.replace(temporary_output_path, output_path)
         print(
             f"Saved tracked 30 Hz condition motion: {output_path} "
-            f"joint_pos={condition_arrays['joint_pos'].shape}",
+            f"joint_pos={condition_arrays['joint_pos'].shape}, "
+            f"success={condition_arrays['is_success'].sum()}/"
+            f"{condition_arrays['is_success'].shape[0]}",
             flush=True,
         )
+
+    def _get_condition_tracking_motion_output_path(
+        self, condition_identity: tuple[str, int, str]
+    ) -> str:
+        model_name, condition_index, condition_name = condition_identity
+        model_output_directory = os.path.join(self.tracked_motion_output_dir, model_name)
+        output_file_name = (
+            f"condition_{condition_index:03d}__{condition_name}__tracked_30fps.npz"
+        )
+        return os.path.join(model_output_directory, output_file_name)
 
     def _clear_current_tracking_motion_export_batch(self) -> None:
         self._current_export_batch_has_initial_state = False
@@ -470,33 +588,104 @@ class InternetVideoDemoTrackingMotionExportCallback(ImEvalCallback):
         self._current_export_batch_global_motion_indices = torch.empty(0, dtype=torch.long)
         self._current_export_batch_motion_num_steps = torch.empty(0, dtype=torch.long)
         self._current_export_batch_motion_fps = torch.empty(0, dtype=torch.float64)
+        self._current_export_batch_terminated = torch.empty(0, dtype=torch.bool)
         self._current_export_batch_frames = {
-            field_name: [] for field_name in EXPORTED_TRACKED_MOTION_FIELD_NAMES
+            field_name: [] for field_name in TRACKED_MOTION_TRAJECTORY_FIELD_NAMES
         }
 
     def _validate_completed_tracking_motion_export(self) -> None:
-        if self._pending_condition_segments:
-            pending_summary = {
-                "/".join([identity[0], f"condition_{identity[1]:03d}"]): len(
-                    pending_condition["sample_offsets"]
-                )
-                for identity, pending_condition in self._pending_condition_segments.items()
-            }
-            raise RuntimeError(f"Incomplete condition exports remain: {pending_summary}")
-        if self._tracked_motion_export_failures:
+        # (4,) int64 cuda, local rank export summary
+        local_export_summary = torch.tensor(
+            [
+                len(self._exported_condition_identities),
+                len(self._tracked_motion_export_failures),
+                len(self._pending_condition_segments),
+                self._clamped_condition_endpoint_count,
+            ],
+            dtype=torch.long,
+            device=self.env.device,
+        )
+        # (world_size, 4) int64 cuda, every rank's export summary
+        gathered_export_summaries = self.accelerator.gather(local_export_summary).reshape(-1, 4)
+        global_export_summary = gathered_export_summaries.sum(dim=0).cpu()
+        self.accelerator.wait_for_everyone()
+
+        exported_condition_count = int(global_export_summary[0].item())
+        export_failure_count = int(global_export_summary[1].item())
+        incomplete_condition_count = int(global_export_summary[2].item())
+        endpoint_clamp_count = int(global_export_summary[3].item())
+        if export_failure_count > 0 or incomplete_condition_count > 0:
             raise RuntimeError(
-                f"Failed to export {len(self._tracked_motion_export_failures)} condition segments; "
-                f"see {self.tracked_motion_export_error_log_path}"
+                f"Distributed export has {export_failure_count} failed and "
+                f"{incomplete_condition_count} incomplete condition segments. See the per-rank "
+                f"error logs in {self.tracked_motion_output_dir}"
             )
-        if len(self._exported_condition_identities) != self.expected_condition_count:
+        if exported_condition_count != self.expected_condition_count:
             raise RuntimeError(
-                f"Exported {len(self._exported_condition_identities)} conditions; "
+                f"Distributed ranks exported {exported_condition_count} conditions; "
                 f"expected {self.expected_condition_count}"
             )
-        print(
-            f"Completed tracked-motion export: conditions={self.expected_condition_count}, "
-            f"target_fps={self.tracked_motion_target_fps:g}, "
-            f"endpoint_clamps={self._clamped_condition_endpoint_count}, "
-            f"output_dir={self.tracked_motion_output_dir}",
-            flush=True,
+        output_validation_failed = False
+        if self.accelerator.is_main_process:
+            try:
+                self._validate_all_expected_condition_output_files()
+            except Exception:
+                output_validation_failed = True
+                with open(
+                    self.tracked_motion_export_error_log_path,
+                    "a",
+                    encoding="utf-8",
+                    buffering=1,
+                ) as error_log:
+                    error_log.write("FAILED FINAL OUTPUT VALIDATION\n")
+                    error_log.write(traceback.format_exc())
+                    error_log.write("\n")
+                    error_log.flush()
+        # (1,) int64 cuda, nonzero only on rank zero when final file validation failed
+        local_output_validation_status = torch.tensor(
+            [int(output_validation_failed)], dtype=torch.long, device=self.env.device
         )
+        gathered_output_validation_status = self.accelerator.gather(
+            local_output_validation_status
+        )  # (world_size,) int64 cuda
+        if bool(gathered_output_validation_status.any()):
+            rank_zero_error_log_path = os.path.join(
+                self.tracked_motion_output_dir,
+                "tracking_motion_export_errors_rank_000.log",
+            )
+            raise RuntimeError(
+                "Final tracked-motion output validation failed; see "
+                f"{rank_zero_error_log_path}"
+            )
+
+        if self.accelerator.is_main_process:
+            print(
+                f"Completed distributed tracked-motion export: "
+                f"conditions={self.expected_condition_count}, "
+                f"target_fps={self.tracked_motion_target_fps:g}, "
+                f"endpoint_clamps={endpoint_clamp_count}, "
+                f"world_size={self.accelerator.num_processes}, "
+                f"output_dir={self.tracked_motion_output_dir}",
+                flush=True,
+            )
+
+    def _validate_all_expected_condition_output_files(self) -> None:
+        for condition_identity in sorted(self.expected_condition_identities):
+            output_path = self._get_condition_tracking_motion_output_path(condition_identity)
+            if not os.path.isfile(output_path):
+                raise FileNotFoundError(f"Missing tracked condition export: {output_path}")
+            with np.load(output_path, allow_pickle=False) as saved_motion:
+                if tuple(saved_motion.files) != EXPORTED_TRACKED_MOTION_FIELD_NAMES:
+                    raise ValueError(
+                        f"Export {output_path} contains unexpected keys: {saved_motion.files}"
+                    )
+                is_success = saved_motion["is_success"]  # (S_condition,) bool CPU
+                if is_success.shape != (self.expected_samples_per_condition,):
+                    raise ValueError(
+                        f"Export {output_path} has is_success shape {is_success.shape}; expected "
+                        f"({self.expected_samples_per_condition},)"
+                    )
+                if is_success.dtype != np.bool_:
+                    raise TypeError(
+                        f"Export {output_path} has is_success dtype {is_success.dtype}; expected bool"
+                    )
