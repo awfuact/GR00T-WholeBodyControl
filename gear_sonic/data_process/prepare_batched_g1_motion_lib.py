@@ -15,6 +15,28 @@ from scipy.spatial import transform
 import torch
 
 from gear_sonic.data_process.convert_soma_csv_to_motion_lib import DOF_AXIS, MJ_TO_IL
+from gear_sonic.data_process.physmodpo_sharded_tracker_candidate_reader import (
+    PHYSMODPO_SOURCE_FORMAT,
+    load_physmodpo_sharded_tracker_candidate_file,
+    read_physmodpo_sharded_tracker_candidate_files,
+)
+
+
+MODEL_CONDITION_GRID_SOURCE_FORMAT = "model_condition_grid"
+SUPPORTED_DATASET_LAYOUTS = (
+    MODEL_CONDITION_GRID_SOURCE_FORMAT,
+    PHYSMODPO_SOURCE_FORMAT,
+)
+STANDARD_BATCHED_G1_ARRAY_NAMES = (
+    "joint_pos",
+    "root_pos_w",
+    "root_quat_w",
+    "body_pos_w",
+    "fps",
+    "num_samples",
+    "sample_indices",
+    "sample_axis",
+)
 
 
 # MuJoCo body indices for the two ankle-roll links. Each foot has four spherical
@@ -104,12 +126,15 @@ def discover_source_files(dataset_root: str) -> tuple[list[str], list[str], list
         if not condition_names:
             raise ValueError(f"No condition directories found for model {model_name}")
         condition_names_by_model[model_name] = condition_names
-        for condition_name in condition_names:
+        for condition_index, condition_name in enumerate(condition_names):
             condition_directory = os.path.join(model_directory, condition_name)
             source_files.append(
                 {
+                    "source_format": MODEL_CONDITION_GRID_SOURCE_FORMAT,
                     "model_name": model_name,
+                    "condition_index": condition_index,
                     "condition_name": condition_name,
+                    "condition_index_width": 3,
                     "npz_path": _find_condition_npz(condition_directory),
                 }
             )
@@ -124,18 +149,28 @@ def discover_source_files(dataset_root: str) -> tuple[list[str], list[str], list
     return model_names, reference_condition_names, source_files
 
 
-def _validate_npz_shapes(npz_data: Any, npz_path: str) -> tuple[int, int, float]:
-    required_keys = {
-        "joint_pos",
-        "root_pos_w",
-        "root_quat_w",
-        "body_pos_w",
-        "fps",
-        "num_samples",
-        "sample_indices",
-        "sample_axis",
-    }
-    missing_keys = sorted(required_keys - set(npz_data.files))
+def load_batched_g1_motion_source_file(source_file: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Load one condition using its layout-specific reader."""
+    if source_file["source_format"] == PHYSMODPO_SOURCE_FORMAT:
+        return load_physmodpo_sharded_tracker_candidate_file(source_file)
+    if source_file["source_format"] != MODEL_CONDITION_GRID_SOURCE_FORMAT:
+        raise ValueError(f"Unsupported source format: {source_file['source_format']}")
+
+    npz_path = source_file["npz_path"]
+    with np.load(npz_path, allow_pickle=False) as npz_data:
+        missing_keys = sorted(set(STANDARD_BATCHED_G1_ARRAY_NAMES) - set(npz_data.files))
+        if missing_keys:
+            raise KeyError(f"Missing required arrays in {npz_path}: {missing_keys}")
+        return {
+            array_name: np.array(npz_data[array_name], copy=True)
+            for array_name in STANDARD_BATCHED_G1_ARRAY_NAMES
+        }
+
+
+def _validate_npz_shapes(
+    npz_data: dict[str, np.ndarray], npz_path: str
+) -> tuple[int, int, float]:
+    missing_keys = sorted(set(STANDARD_BATCHED_G1_ARRAY_NAMES) - set(npz_data))
     if missing_keys:
         raise KeyError(f"Missing required arrays in {npz_path}: {missing_keys}")
 
@@ -219,31 +254,31 @@ def validate_coordinate_convention(
 
     for source_file in source_files:
         npz_path = source_file["npz_path"]
-        with np.load(npz_path, allow_pickle=False) as npz_data:
-            num_samples, num_frames, _ = _validate_npz_shapes(npz_data, npz_path)
-            sample_indices = _sample_indices(num_samples, maximum_samples_per_file)
-            frame_indices = _sample_indices(num_frames, maximum_frames_per_file)
+        npz_data = load_batched_g1_motion_source_file(source_file)
+        num_samples, num_frames, _ = _validate_npz_shapes(npz_data, npz_path)
+        sample_indices = _sample_indices(num_samples, maximum_samples_per_file)
+        frame_indices = _sample_indices(num_frames, maximum_frames_per_file)
 
-            root_pos_w = torch.from_numpy(
-                npz_data["root_pos_w"][sample_indices][:, frame_indices]
-            ).float()  # (Sv, Tv, 3) float32 CPU, meters
-            root_quat_wxyz = torch.from_numpy(
-                npz_data["root_quat_w"][sample_indices][:, frame_indices]
-            ).float()  # (Sv, Tv, 4) float32 CPU, wxyz
-            joint_pos_isaaclab = torch.from_numpy(
-                npz_data["joint_pos"][sample_indices][:, frame_indices]
-            ).float()  # (Sv, Tv, 29) float32 CPU, radians
-            joint_pos_mujoco = joint_pos_isaaclab[..., MJ_TO_IL]  # (Sv, Tv, 29) float32 CPU
-            body_pos_isaaclab = torch.from_numpy(
-                npz_data["body_pos_w"][sample_indices][:, frame_indices]
-            ).float()  # (Sv, Tv, 30, 3) float32 CPU, meters
-            body_pos_mujoco = body_pos_isaaclab[
-                ..., ISAACLAB_TO_MUJOCO_BODY, :
-            ]  # (Sv, Tv, 30, 3) float32 CPU, meters
-            root_body_error_m = torch.linalg.vector_norm(
-                body_pos_isaaclab[..., 0, :] - root_pos_w,
-                dim=-1,
-            )  # (Sv, Tv) float32 CPU, meters
+        root_pos_w = torch.from_numpy(
+            npz_data["root_pos_w"][sample_indices][:, frame_indices]
+        ).float()  # (Sv, Tv, 3) float32 CPU, meters
+        root_quat_wxyz = torch.from_numpy(
+            npz_data["root_quat_w"][sample_indices][:, frame_indices]
+        ).float()  # (Sv, Tv, 4) float32 CPU, wxyz
+        joint_pos_isaaclab = torch.from_numpy(
+            npz_data["joint_pos"][sample_indices][:, frame_indices]
+        ).float()  # (Sv, Tv, 29) float32 CPU, radians
+        joint_pos_mujoco = joint_pos_isaaclab[..., MJ_TO_IL]  # (Sv, Tv, 29) float32 CPU
+        body_pos_isaaclab = torch.from_numpy(
+            npz_data["body_pos_w"][sample_indices][:, frame_indices]
+        ).float()  # (Sv, Tv, 30, 3) float32 CPU, meters
+        body_pos_mujoco = body_pos_isaaclab[
+            ..., ISAACLAB_TO_MUJOCO_BODY, :
+        ]  # (Sv, Tv, 30, 3) float32 CPU, meters
+        root_body_error_m = torch.linalg.vector_norm(
+            body_pos_isaaclab[..., 0, :] - root_pos_w,
+            dim=-1,
+        )  # (Sv, Tv) float32 CPU, meters
 
         qpos_mujoco = torch.cat(
             [root_pos_w, root_quat_wxyz, joint_pos_mujoco], dim=-1
@@ -356,9 +391,12 @@ def validate_coordinate_convention(
         "mean_sampled_root_vs_body_pelvis_error_m": mean_root_body_error_m,
         "max_sampled_root_vs_body_pelvis_error_m": root_body_max_error_m,
         "diagnostic_note": (
-            "body_pos_w diverges from the canonical qpos fields after frame zero in the "
-            "provided generator output. The evaluator intentionally reconstructs motion "
-            "from root_pos_w, root_quat_w, and joint_pos."
+            "body_pos_w is FK-consistent with root_pos_w, root_quat_w, and joint_pos "
+            "over the sampled trajectory."
+            if sampled_trajectory_max_error_m <= tolerance_m
+            else "body_pos_w diverges from the canonical qpos fields after frame zero. "
+            "The evaluator intentionally reconstructs motion from root_pos_w, "
+            "root_quat_w, and joint_pos."
         ),
         "per_file": per_file_results,
     }
@@ -452,6 +490,10 @@ def _atomic_json_dump(value: Any, output_path: str) -> None:
 def prepare_motion_lib(
     dataset_root: str,
     output_root: str,
+    dataset_layout: str,
+    source_fps: float,
+    condition_start: int,
+    condition_end: int | None,
     validate_coordinates: bool,
     maximum_validation_samples_per_file: int,
     maximum_validation_frames_per_file: int,
@@ -459,13 +501,33 @@ def prepare_motion_lib(
     ground_initial_support: bool,
     overwrite_existing_motions: bool,
 ) -> str:
-    """Convert all model/condition/sample entries and return the manifest path."""
+    """Convert the selected model/condition/sample entries and return the manifest path."""
     dataset_root = os.path.abspath(dataset_root)
     output_root = os.path.abspath(output_root)
     motion_lib_directory = os.path.join(output_root, "motions")
     os.makedirs(motion_lib_directory, exist_ok=True)
 
-    model_names, condition_names, source_files = discover_source_files(dataset_root)
+    if dataset_layout == MODEL_CONDITION_GRID_SOURCE_FORMAT:
+        if condition_start != 0 or condition_end is not None:
+            raise ValueError(
+                "condition_start/condition_end are only supported for "
+                f"dataset_layout={PHYSMODPO_SOURCE_FORMAT}"
+            )
+        model_names, condition_names, source_files = discover_source_files(dataset_root)
+    elif dataset_layout == PHYSMODPO_SOURCE_FORMAT:
+        model_names, condition_names, source_files = (
+            read_physmodpo_sharded_tracker_candidate_files(
+                shards_root=dataset_root,
+                source_fps=source_fps,
+                condition_start=condition_start,
+                condition_end=condition_end,
+            )
+        )
+    else:
+        raise ValueError(
+            f"Unsupported dataset_layout={dataset_layout!r}; expected one of "
+            f"{SUPPORTED_DATASET_LAYOUTS}"
+        )
     coordinate_validation = None
     if validate_coordinates:
         coordinate_validation = validate_coordinate_convention(
@@ -491,81 +553,84 @@ def prepare_motion_lib(
             model_name = source_file["model_name"]
             condition_name = source_file["condition_name"]
             npz_path = source_file["npz_path"]
-            condition_index = condition_names.index(condition_name)
+            condition_index = int(source_file["condition_index"])
+            condition_index_width = int(source_file["condition_index_width"])
             output_directory = os.path.join(
                 motion_lib_directory,
                 model_name,
-                f"condition_{condition_index:03d}",
+                f"condition_{condition_index:0{condition_index_width}d}",
             )
             os.makedirs(output_directory, exist_ok=True)
 
             try:
-                with np.load(npz_path, allow_pickle=False) as npz_data:
-                    num_samples, num_frames, fps = _validate_npz_shapes(npz_data, npz_path)
-                    if samples_per_condition is None:
-                        samples_per_condition = num_samples
-                    elif num_samples != samples_per_condition:
-                        raise ValueError(
-                            f"Expected {samples_per_condition} samples per condition, but "
-                            f"{npz_path} contains {num_samples}"
-                        )
-                    joint_pos = npz_data["joint_pos"]  # (S, T, 29) float32, IsaacLab order
-                    root_pos_w = npz_data["root_pos_w"]  # (S, T, 3) float32, meters
-                    root_quat_wxyz = npz_data["root_quat_w"]  # (S, T, 4) float32, wxyz
-                    source_sample_indices = npz_data["sample_indices"].astype(np.int64)
-                    if ground_initial_support:
-                        root_z_offsets_m = _compute_initial_support_grounding_offsets(
-                            joint_pos_isaaclab=joint_pos,
-                            root_pos_w=root_pos_w,
-                            root_quat_wxyz=root_quat_wxyz,
-                            humanoid_fk=grounding_humanoid_fk,
-                        )  # (S,) float32, meters
-                    else:
-                        root_z_offsets_m = np.zeros(num_samples, dtype=np.float32)  # (S,) float32
+                npz_data = load_batched_g1_motion_source_file(source_file)
+                num_samples, num_frames, fps = _validate_npz_shapes(npz_data, npz_path)
+                if samples_per_condition is None:
+                    samples_per_condition = num_samples
+                elif num_samples != samples_per_condition:
+                    raise ValueError(
+                        f"Expected {samples_per_condition} samples per condition, but "
+                        f"{npz_path} contains {num_samples}"
+                    )
+                joint_pos = npz_data["joint_pos"]  # (S, T, 29) float32, IsaacLab order
+                root_pos_w = npz_data["root_pos_w"]  # (S, T, 3) float32, meters
+                root_quat_wxyz = npz_data["root_quat_w"]  # (S, T, 4) float32, wxyz
+                source_sample_indices = npz_data["sample_indices"].astype(np.int64)
+                if ground_initial_support:
+                    root_z_offsets_m = _compute_initial_support_grounding_offsets(
+                        joint_pos_isaaclab=joint_pos,
+                        root_pos_w=root_pos_w,
+                        root_quat_wxyz=root_quat_wxyz,
+                        humanoid_fk=grounding_humanoid_fk,
+                    )  # (S,) float32, meters
+                else:
+                    root_z_offsets_m = np.zeros(num_samples, dtype=np.float32)  # (S,) float32
 
-                    for sample_offset in range(num_samples):
-                        source_sample_index = int(source_sample_indices[sample_offset])
-                        motion_key = (
-                            f"{model_name}__condition_{condition_index:03d}__"
-                            f"sample_{source_sample_index:03d}"
+                for sample_offset in range(num_samples):
+                    source_sample_index = int(source_sample_indices[sample_offset])
+                    motion_key = (
+                        f"{model_name}__"
+                        f"condition_{condition_index:0{condition_index_width}d}__"
+                        f"sample_{source_sample_index:03d}"
+                    )
+                    output_path = os.path.join(output_directory, motion_key + ".pkl")
+                    try:
+                        root_z_offset_m = float(root_z_offsets_m[sample_offset])
+                        if overwrite_existing_motions or not os.path.exists(output_path):
+                            grounded_root_pos_w = root_pos_w[sample_offset].copy()
+                            grounded_root_pos_w[:, 2] += root_z_offset_m
+                            motion_entry = _convert_sample_to_motion_entry(
+                                joint_pos_isaaclab=joint_pos[sample_offset],
+                                root_pos_w=grounded_root_pos_w,
+                                root_quat_wxyz=root_quat_wxyz[sample_offset],
+                                fps=fps,
+                            )
+                            _atomic_joblib_dump({motion_key: motion_entry}, output_path)
+                        applied_root_z_offsets_m.append(root_z_offset_m)
+                        motion_records.append(
+                            {
+                                "motion_key": motion_key,
+                                "model_name": model_name,
+                                "condition_index": condition_index,
+                                "condition_name": condition_name,
+                                "sample_offset": sample_offset,
+                                "source_sample_index": source_sample_index,
+                                "num_frames": num_frames,
+                                "fps": fps,
+                                "root_z_offset_m": root_z_offset_m,
+                                "source_npz": npz_path,
+                                "motion_pkl": output_path,
+                            }
                         )
-                        output_path = os.path.join(output_directory, motion_key + ".pkl")
-                        try:
-                            root_z_offset_m = float(root_z_offsets_m[sample_offset])
-                            if overwrite_existing_motions or not os.path.exists(output_path):
-                                grounded_root_pos_w = root_pos_w[sample_offset].copy()
-                                grounded_root_pos_w[:, 2] += root_z_offset_m
-                                motion_entry = _convert_sample_to_motion_entry(
-                                    joint_pos_isaaclab=joint_pos[sample_offset],
-                                    root_pos_w=grounded_root_pos_w,
-                                    root_quat_wxyz=root_quat_wxyz[sample_offset],
-                                    fps=fps,
-                                )
-                                _atomic_joblib_dump({motion_key: motion_entry}, output_path)
-                            applied_root_z_offsets_m.append(root_z_offset_m)
-                            motion_records.append(
-                                {
-                                    "motion_key": motion_key,
-                                    "model_name": model_name,
-                                    "condition_index": condition_index,
-                                    "condition_name": condition_name,
-                                    "sample_offset": sample_offset,
-                                    "source_sample_index": source_sample_index,
-                                    "num_frames": num_frames,
-                                    "fps": fps,
-                                    "root_z_offset_m": root_z_offset_m,
-                                    "source_npz": npz_path,
-                                    "motion_pkl": output_path,
-                                }
-                            )
-                        except Exception:
-                            failed_motion_count += 1
-                            error_log.write(
-                                f"FAILED {model_name}/{condition_name}/sample_{source_sample_index:03d}\n"
-                            )
-                            error_log.write(traceback.format_exc())
-                            error_log.write("\n")
-                            error_log.flush()
+                    except Exception:
+                        failed_motion_count += 1
+                        error_log.write(
+                            f"FAILED {model_name}/{condition_name}/"
+                            f"sample_{source_sample_index:03d}\n"
+                        )
+                        error_log.write(traceback.format_exc())
+                        error_log.write("\n")
+                        error_log.flush()
             except Exception:
                 failed_motion_count += samples_per_condition or 1
                 error_log.write(f"FAILED SOURCE {model_name}/{condition_name}: {npz_path}\n")
@@ -589,6 +654,7 @@ def prepare_motion_lib(
 
     manifest = {
         "format_version": 1,
+        "dataset_layout": dataset_layout,
         "dataset_root": dataset_root,
         "motion_lib_dir": motion_lib_directory,
         "model_names": model_names,
@@ -634,6 +700,29 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset-root", required=True)
     parser.add_argument("--output-root", required=True)
+    parser.add_argument(
+        "--dataset-layout",
+        choices=SUPPORTED_DATASET_LAYOUTS,
+        default=MODEL_CONDITION_GRID_SOURCE_FORMAT,
+    )
+    parser.add_argument(
+        "--source-fps",
+        type=float,
+        default=30.0,
+        help="FPS injected by readers whose minimal source files omit it.",
+    )
+    parser.add_argument(
+        "--condition-start",
+        type=int,
+        default=0,
+        help="Inclusive global condition index for the PhysMoDPO shard reader.",
+    )
+    parser.add_argument(
+        "--condition-end",
+        type=int,
+        default=None,
+        help="Exclusive global condition index for the PhysMoDPO shard reader.",
+    )
     parser.add_argument("--skip-coordinate-validation", action="store_true")
     parser.add_argument("--maximum-validation-samples-per-file", type=int, default=128)
     parser.add_argument("--maximum-validation-frames-per-file", type=int, default=32)
@@ -652,6 +741,10 @@ def main() -> None:
     prepare_motion_lib(
         dataset_root=args.dataset_root,
         output_root=args.output_root,
+        dataset_layout=args.dataset_layout,
+        source_fps=args.source_fps,
+        condition_start=args.condition_start,
+        condition_end=args.condition_end,
         validate_coordinates=not args.skip_coordinate_validation,
         maximum_validation_samples_per_file=args.maximum_validation_samples_per_file,
         maximum_validation_frames_per_file=args.maximum_validation_frames_per_file,

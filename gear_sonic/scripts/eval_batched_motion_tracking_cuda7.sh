@@ -4,6 +4,10 @@ set -euo pipefail
 
 PROJECT_ROOT="/mnt/ddn/hongjie/humanoid/GR00T-WholeBodyControl"
 DATASET_ROOT="${DATASET_ROOT:-}"
+DATASET_LAYOUT="${DATASET_LAYOUT:-model_condition_grid}"
+SOURCE_FPS="${SOURCE_FPS:-30.0}"
+CONDITION_START="${CONDITION_START:-0}"
+CONDITION_END="${CONDITION_END:-}"
 : "${OUTPUT_ROOT:?Set OUTPUT_ROOT for motion cache, metrics, and tracked motion files}"
 MOTION_CACHE_ROOT="${MOTION_CACHE_ROOT:-${OUTPUT_ROOT}/motion_lib_cache}"
 MANIFEST_JSON="${MANIFEST_JSON:-${MOTION_CACHE_ROOT}/manifest.json}"
@@ -19,6 +23,8 @@ ACCELERATE_BIN="${ACCELERATE_BIN:-accelerate}"
 
 RUN_PREPARE="${RUN_PREPARE:-1}"
 RUN_EVAL="${RUN_EVAL:-1}"
+MAXIMUM_VALIDATION_SAMPLES_PER_FILE="${MAXIMUM_VALIDATION_SAMPLES_PER_FILE:-128}"
+MAXIMUM_VALIDATION_FRAMES_PER_FILE="${MAXIMUM_VALIDATION_FRAMES_PER_FILE:-32}"
 
 export CUDA_VISIBLE_DEVICES="${CUDA_DEVICE}"
 export SONIC_ISOLATE_VISIBLE_DEVICE=1
@@ -30,10 +36,21 @@ cd "${PROJECT_ROOT}"
 
 if [[ "${RUN_PREPARE}" == "1" ]]; then
     : "${DATASET_ROOT:?Set DATASET_ROOT when RUN_PREPARE=1}"
-    "${PYTHON_BIN}" gear_sonic/data_process/prepare_batched_g1_motion_lib.py \
-        --dataset-root "${DATASET_ROOT}" \
-        --output-root "${MOTION_CACHE_ROOT}" \
+    PREPARE_ARGUMENTS=(
+        --dataset-root "${DATASET_ROOT}"
+        --dataset-layout "${DATASET_LAYOUT}"
+        --source-fps "${SOURCE_FPS}"
+        --condition-start "${CONDITION_START}"
+        --output-root "${MOTION_CACHE_ROOT}"
+        --maximum-validation-samples-per-file "${MAXIMUM_VALIDATION_SAMPLES_PER_FILE}"
+        --maximum-validation-frames-per-file "${MAXIMUM_VALIDATION_FRAMES_PER_FILE}"
         --overwrite-existing-motions
+    )
+    if [[ -n "${CONDITION_END}" ]]; then
+        PREPARE_ARGUMENTS+=(--condition-end "${CONDITION_END}")
+    fi
+    "${PYTHON_BIN}" gear_sonic/data_process/prepare_batched_g1_motion_lib.py \
+        "${PREPARE_ARGUMENTS[@]}"
 fi
 
 if [[ "${RUN_EVAL}" == "1" ]]; then
