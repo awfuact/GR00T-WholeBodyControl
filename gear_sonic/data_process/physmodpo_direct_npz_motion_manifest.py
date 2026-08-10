@@ -13,6 +13,13 @@ from gear_sonic.data_process.physmodpo_sharded_tracker_candidate_reader import (
 
 
 PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT = "physmodpo_direct_npz_motion_v1"
+SMALL_MULTI_MODEL_SHARDED_TRACKER_DIRECT_NPZ_MANIFEST_FORMAT = (
+    "small_multi_model_sharded_tracker_direct_npz_v1"
+)
+SUPPORTED_DIRECT_NPZ_MOTION_MANIFEST_FORMATS = {
+    PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT,
+    SMALL_MULTI_MODEL_SHARDED_TRACKER_DIRECT_NPZ_MANIFEST_FORMAT,
+}
 
 
 def _atomic_json_dump(value: Any, output_path: str) -> None:
@@ -131,19 +138,34 @@ def slice_physmodpo_direct_npz_motion_manifest(
 
 
 def load_physmodpo_direct_npz_motion_manifest(manifest_path: str) -> dict[str, Any]:
+    manifest = load_direct_npz_motion_manifest(manifest_path)
+    if manifest.get("format") != PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT:
+        raise ValueError(f"Unexpected PhysMoDPO direct NPZ format: {manifest_path}")
+    return manifest
+
+
+def load_direct_npz_motion_manifest(manifest_path: str) -> dict[str, Any]:
+    """Load either supported direct-NPZ manifest without changing its motion order."""
     with open(manifest_path, encoding="utf-8") as manifest_file:
         manifest = json.load(manifest_file)
-    if manifest.get("format") != PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT:
+    if not is_direct_npz_motion_manifest(manifest):
         raise ValueError(f"Unexpected direct NPZ manifest format: {manifest_path}")
     if int(manifest.get("format_version", -1)) != 2:
         raise ValueError(f"Unexpected direct NPZ manifest version: {manifest_path}")
-    if len(manifest["conditions"]) != int(manifest["condition_count"]):
+    expected_condition_record_count = int(manifest["model_count"]) * int(
+        manifest["condition_count"]
+    )
+    if len(manifest["conditions"]) != expected_condition_record_count:
         raise ValueError(f"Condition count mismatch in {manifest_path}")
-    if int(manifest["motion_count"]) != int(manifest["condition_count"]) * int(
+    if int(manifest["motion_count"]) != expected_condition_record_count * int(
         manifest["samples_per_condition"]
     ):
         raise ValueError(f"Motion count mismatch in {manifest_path}")
     return manifest
+
+
+def is_direct_npz_motion_manifest(manifest: dict[str, Any]) -> bool:
+    return manifest.get("format") in SUPPORTED_DIRECT_NPZ_MOTION_MANIFEST_FORMATS
 
 
 def expand_physmodpo_direct_npz_motion_records(
@@ -192,7 +214,7 @@ def get_motion_keys_and_records_from_manifest(
     manifest: dict[str, Any],
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Return one deterministic per-motion view for legacy and direct manifests."""
-    if manifest.get("format") == PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT:
+    if is_direct_npz_motion_manifest(manifest):
         return expand_physmodpo_direct_npz_motion_records(manifest)
 
     motion_keys = list(manifest["motion_keys"])

@@ -98,8 +98,8 @@ import yaml
 
 from gear_sonic import train_agent_trl
 from gear_sonic.data_process.physmodpo_direct_npz_motion_manifest import (
-    PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT,
     get_motion_keys_and_records_from_manifest,
+    is_direct_npz_motion_manifest,
 )
 from gear_sonic.trl.utils import common as trl_utils_common
 from gear_sonic.trl.utils import scheduler
@@ -286,14 +286,14 @@ def _load_and_validate_motion_manifest(
                 f"tolerance {validation_tolerance_m} m"
             )
 
-    is_direct_npz_manifest = (
-        manifest.get("format") == PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT
-    )
+    is_direct_npz_manifest = is_direct_npz_motion_manifest(manifest)
     if is_direct_npz_manifest:
         conditions = list(manifest["conditions"])
-        if len(conditions) != condition_count:
+        expected_condition_record_count = model_count * condition_count
+        if len(conditions) != expected_condition_record_count:
             raise ValueError(
-                f"Expected {condition_count} direct NPZ conditions, found {len(conditions)}"
+                f"Expected {expected_condition_record_count} direct NPZ conditions, "
+                f"found {len(conditions)}"
             )
         if validate_motion_files:
             missing_npz_paths = sorted(
@@ -335,7 +335,7 @@ def _motion_library_source_path(
     manifest: dict[str, Any],
     manifest_path: str,
 ) -> str:
-    if manifest.get("format") == PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT:
+    if is_direct_npz_motion_manifest(manifest):
         return os.path.abspath(manifest_path)
     return os.path.abspath(str(manifest["motion_lib_dir"]))
 
@@ -365,15 +365,16 @@ def _configure_batched_motion_tracking_eval(
         config.motion_dataset_manifest = manifest_path
         config.eval_output_dir = eval_output_directory
         config.tracked_motion_output_dir = tracked_motion_output_directory
-        config.use_physmodpo_direct_npz_motion_lib = (
-            manifest.get("format") == PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT
-        )
+        config.use_direct_npz_motion_lib = is_direct_npz_motion_manifest(manifest)
         motion_lib_config = config.manager_env.commands.motion.motion_lib_cfg
         motion_lib_config.motion_file = motion_library_source_path
         motion_lib_config.smpl_motion_file = "zeros"
         motion_lib_config.num_load_jobs = 1
         motion_lib_config.filter_motion_keys = motion_keys
         motion_lib_config.direct_npz_samples_per_condition = int(
+            manifest["samples_per_condition"]
+        )
+        motion_lib_config.direct_npz_initial_motion_count = int(
             manifest["samples_per_condition"]
         )
         if motion_lib_config.get("adaptive_sampling", None) is not None:
@@ -426,6 +427,9 @@ def _replace_environment_motion_library(
     motion_library_config.filter_motion_keys = motion_keys
     motion_library_config.num_load_jobs = 1
     motion_library_config.direct_npz_samples_per_condition = int(
+        manifest["samples_per_condition"]
+    )
+    motion_library_config.direct_npz_initial_motion_count = int(
         manifest["samples_per_condition"]
     )
     if motion_library_config.get("adaptive_sampling", None) is not None:
@@ -820,7 +824,7 @@ def main(override_config: omegaconf.OmegaConf):
                     if "motion_lib_cfg" in env_config.commands.motion:
                         env_config.commands.motion.motion_lib_cfg.filter_motion_keys = filter_keys
 
-    if config.get("use_physmodpo_direct_npz_motion_lib", False):
+    if config.get("use_direct_npz_motion_lib", False):
         from gear_sonic.envs.manager_env.mdp import commands as manager_env_commands
         from gear_sonic.utils.motion_lib.physmodpo_direct_npz_motion_lib_robot import (
             PhysMoDPODirectNpzMotionLibRobot,

@@ -12,7 +12,7 @@ from scipy.spatial import transform
 from gear_sonic.data_process.convert_soma_csv_to_motion_lib import DOF_AXIS, MJ_TO_IL
 from gear_sonic.data_process.physmodpo_direct_npz_motion_manifest import (
     expand_physmodpo_direct_npz_motion_records,
-    load_physmodpo_direct_npz_motion_manifest,
+    load_direct_npz_motion_manifest,
 )
 from gear_sonic.data_process.physmodpo_sharded_tracker_candidate_reader import (
     PHYSMODPO_TRACKER_ARRAY_NAMES,
@@ -52,7 +52,7 @@ class PhysMoDPODirectNpzMotionLibRobot(MotionLibRobot):
     """Preserve SONIC FK/interpolation while removing the intermediate PKL cache."""
 
     def load_data(self, motion_file: str) -> None:
-        manifest = load_physmodpo_direct_npz_motion_manifest(motion_file)
+        manifest = load_direct_npz_motion_manifest(motion_file)
         motion_keys, motion_records = expand_physmodpo_direct_npz_motion_records(manifest)
         data_by_motion_key = dict(zip(motion_keys, motion_records, strict=True))
 
