@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from typing import Any
 
 import numpy as np
@@ -20,7 +21,9 @@ from gear_sonic.data_process.physmodpo_sharded_tracker_candidate_reader import (
 )
 
 
-def _load_and_validate_model_manifest(model_directory: str) -> dict[str, Any]:
+def _load_and_validate_model_manifest(
+    model_directory: str,
+) -> tuple[dict[str, Any], list[str], list[int]]:
     model_manifest_path = os.path.join(model_directory, "manifest.json")
     with open(model_manifest_path, encoding="utf-8") as model_manifest_file:
         model_manifest = json.load(model_manifest_file)
@@ -42,19 +45,129 @@ def _load_and_validate_model_manifest(model_directory: str) -> dict[str, Any]:
     if tuple(model_manifest.get("tracker_keys", ())) != PHYSMODPO_TRACKER_ARRAY_NAMES:
         raise ValueError(f"Unexpected tracker keys in {model_manifest_path}")
 
-    condition_count = int(model_manifest["source_num_conditions"])
-    shard_count = int(model_manifest["shard_count"])
+    condition_count_value = model_manifest.get(
+        "source_num_conditions", model_manifest.get("conditions")
+    )
+    if condition_count_value is None:
+        raise KeyError(f"Missing condition count in {model_manifest_path}")
+    condition_count = int(condition_count_value)
+    condition_names = list(
+        model_manifest.get(
+            "condition_names",
+            [
+                f"condition_{condition_index:06d}"
+                for condition_index in range(condition_count)
+            ],
+        )
+    )
+    if len(condition_names) != condition_count:
+        raise ValueError(f"Condition name count mismatch in {model_manifest_path}")
+    expected_condition_names = [
+        f"condition_{condition_index:06d}"
+        for condition_index in range(condition_count)
+    ]
+    if condition_names != expected_condition_names:
+        raise ValueError(f"Unexpected condition names in {model_manifest_path}")
+
+    raw_frame_counts = model_manifest.get("frame_counts")
+    if raw_frame_counts is None:
+        if "frames" not in model_manifest:
+            raise KeyError(f"Missing frame counts in {model_manifest_path}")
+        frame_counts = [int(model_manifest["frames"])] * condition_count
+    else:
+        if set(raw_frame_counts) != set(condition_names):
+            raise ValueError(f"Frame-count keys mismatch in {model_manifest_path}")
+        frame_counts = [int(raw_frame_counts[name]) for name in condition_names]
+    if any(frame_count <= 0 for frame_count in frame_counts):
+        raise ValueError(f"Non-positive frame count in {model_manifest_path}")
+
     if int(model_manifest["completed_conditions"]) != condition_count:
         raise ValueError(f"Incomplete tracker conditions in {model_manifest_path}")
     if int(model_manifest["completed_output_conditions"]) != condition_count:
         raise ValueError(f"Incomplete tracker outputs in {model_manifest_path}")
-    if int(model_manifest["completed_output_shards"]) != shard_count:
-        raise ValueError(f"Incomplete tracker shards in {model_manifest_path}")
     if int(model_manifest["candidates_per_condition"]) != int(
         model_manifest["samples_per_condition"]
     ):
         raise ValueError(f"Inconsistent sample count in {model_manifest_path}")
-    return model_manifest
+    return model_manifest, condition_names, frame_counts
+
+
+def _index_and_validate_sharded_condition_paths(
+    *,
+    model_directory: str,
+    model_manifest: dict[str, Any],
+    condition_count: int,
+) -> list[str]:
+    """Return condition NPZ paths after validating a contiguous shard partition."""
+    shards_directory = os.path.join(model_directory, "shards")
+    shard_directory_names = sorted(os.listdir(shards_directory))
+    if not shard_directory_names:
+        raise ValueError(f"No shard directories found in {shards_directory}")
+    if any(
+        not os.path.isdir(os.path.join(shards_directory, shard_directory_name))
+        for shard_directory_name in shard_directory_names
+    ):
+        raise ValueError(f"Unexpected files in {shards_directory}")
+
+    manifest_shard_count = model_manifest.get("shard_count")
+    if manifest_shard_count is not None and int(manifest_shard_count) != len(
+        shard_directory_names
+    ):
+        raise ValueError(f"Shard count mismatch in {shards_directory}")
+    if int(model_manifest["completed_output_shards"]) != len(shard_directory_names):
+        raise ValueError(f"Incomplete tracker shards in {shards_directory}")
+
+    condition_paths: list[str | None] = [None] * condition_count
+    expected_next_shard_start = 0
+    shard_name_pattern = re.compile(r"shard_(\d{6})_(\d{6})")
+    for shard_directory_name in shard_directory_names:
+        shard_name_match = shard_name_pattern.fullmatch(shard_directory_name)
+        if shard_name_match is None:
+            raise ValueError(
+                f"Unexpected shard directory name in {shards_directory}: "
+                f"{shard_directory_name}"
+            )
+        shard_start, shard_end = (
+            int(value) for value in shard_name_match.groups()
+        )
+        if (
+            shard_start != expected_next_shard_start
+            or shard_end <= shard_start
+            or shard_end > condition_count
+        ):
+            raise ValueError(
+                f"Non-contiguous shard range {shard_directory_name} in "
+                f"{shards_directory}"
+            )
+        expected_next_shard_start = shard_end
+
+        expected_condition_file_names = [
+            f"condition_{condition_index:06d}.npz"
+            for condition_index in range(shard_start, shard_end)
+        ]
+        shard_directory = os.path.join(shards_directory, shard_directory_name)
+        actual_condition_file_names = sorted(os.listdir(shard_directory))
+        if actual_condition_file_names != expected_condition_file_names:
+            raise ValueError(
+                f"Unexpected condition files in {shard_directory}: "
+                f"{actual_condition_file_names}"
+            )
+        for condition_index, condition_file_name in zip(
+            range(shard_start, shard_end),
+            actual_condition_file_names,
+            strict=True,
+        ):
+            condition_paths[condition_index] = os.path.join(
+                shard_directory, condition_file_name
+            )
+
+    if expected_next_shard_start != condition_count or any(
+        condition_path is None for condition_path in condition_paths
+    ):
+        raise ValueError(
+            f"Shards in {shards_directory} do not cover {condition_count} conditions"
+        )
+    return [str(condition_path) for condition_path in condition_paths]
 
 
 def _validate_tracker_npz(
@@ -108,18 +221,19 @@ def build_small_multi_model_sharded_tracker_direct_npz_manifest(
     *,
     dataset_root: str,
     source_fps: float,
+    selected_model_names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Index every model and condition into one small direct-NPZ evaluation."""
+    """Index selected models and variable-length conditions for direct evaluation."""
     dataset_root = os.path.abspath(dataset_root)
     if source_fps <= 0.0:
         raise ValueError("source_fps must be positive")
     entry_names = sorted(os.listdir(dataset_root))
-    model_names = [
+    available_model_names = [
         entry_name
         for entry_name in entry_names
         if os.path.isdir(os.path.join(dataset_root, entry_name))
     ]
-    if not model_names:
+    if not available_model_names:
         raise ValueError(f"No model directories found in {dataset_root}")
     unexpected_root_files = [
         entry_name
@@ -128,69 +242,58 @@ def build_small_multi_model_sharded_tracker_direct_npz_manifest(
     ]
     if unexpected_root_files:
         raise ValueError(f"Unexpected files in {dataset_root}: {unexpected_root_files}")
+    if selected_model_names is None:
+        model_names = available_model_names
+    else:
+        model_names = sorted(selected_model_names)
+        if not model_names or len(set(model_names)) != len(model_names):
+            raise ValueError("selected_model_names must be non-empty and unique")
+        missing_model_names = sorted(set(model_names) - set(available_model_names))
+        if missing_model_names:
+            raise ValueError(
+                f"Missing selected models in {dataset_root}: {missing_model_names}"
+            )
 
     condition_records: list[dict[str, Any]] = []
     reference_condition_count: int | None = None
+    reference_condition_names: list[str] | None = None
     reference_samples_per_condition: int | None = None
-    reference_num_frames: int | None = None
+    all_frame_counts: list[int] = []
     for model_name in model_names:
         model_directory = os.path.join(dataset_root, model_name)
-        model_manifest = _load_and_validate_model_manifest(model_directory)
-        condition_count = int(model_manifest["source_num_conditions"])
+        model_manifest, condition_names, frame_counts = (
+            _load_and_validate_model_manifest(model_directory)
+        )
+        condition_count = len(condition_names)
         samples_per_condition = int(model_manifest["samples_per_condition"])
-        num_frames = int(model_manifest["frames"])
-        conditions_per_shard = int(model_manifest["conditions_per_shard"])
-        shard_count = int(model_manifest["shard_count"])
+        manifest_source_fps = model_manifest.get("fps")
+        if manifest_source_fps is not None and not np.isclose(
+            float(manifest_source_fps), source_fps
+        ):
+            raise ValueError(
+                f"FPS mismatch in {model_directory}: "
+                f"{float(manifest_source_fps)} != {source_fps}"
+            )
         if reference_condition_count is None:
             reference_condition_count = condition_count
+            reference_condition_names = condition_names
             reference_samples_per_condition = samples_per_condition
-            reference_num_frames = num_frames
         elif (
             condition_count != reference_condition_count
+            or condition_names != reference_condition_names
             or samples_per_condition != reference_samples_per_condition
-            or num_frames != reference_num_frames
         ):
-            raise ValueError("Tracker shape metadata differs between model directories")
+            raise ValueError("Tracker grid metadata differs between model directories")
 
-        shards_directory = os.path.join(model_directory, "shards")
-        expected_shard_directory_names = [
-            f"shard_{shard_start:06d}_{min(shard_start + conditions_per_shard, condition_count):06d}"
-            for shard_start in range(0, condition_count, conditions_per_shard)
-        ]
-        actual_shard_directory_names = sorted(os.listdir(shards_directory))
-        if actual_shard_directory_names != expected_shard_directory_names:
-            raise ValueError(
-                f"Unexpected shard directories in {shards_directory}: "
-                f"{actual_shard_directory_names}"
-            )
-        if len(actual_shard_directory_names) != shard_count:
-            raise ValueError(f"Shard count mismatch in {shards_directory}")
-
-        for shard_directory_name in actual_shard_directory_names:
-            shard_range = shard_directory_name.removeprefix("shard_").split("_")
-            shard_start, shard_end = (int(value) for value in shard_range)
-            expected_condition_file_names = [
-                f"condition_{condition_index:06d}.npz"
-                for condition_index in range(shard_start, shard_end)
-            ]
-            shard_directory = os.path.join(shards_directory, shard_directory_name)
-            actual_condition_file_names = sorted(os.listdir(shard_directory))
-            if actual_condition_file_names != expected_condition_file_names:
-                raise ValueError(
-                    f"Unexpected condition files in {shard_directory}: "
-                    f"{actual_condition_file_names}"
-                )
+        condition_paths = _index_and_validate_sharded_condition_paths(
+            model_directory=model_directory,
+            model_manifest=model_manifest,
+            condition_count=condition_count,
+        )
 
         for condition_index in range(condition_count):
-            shard_start = (condition_index // conditions_per_shard) * conditions_per_shard
-            shard_end = min(shard_start + conditions_per_shard, condition_count)
-            npz_path = os.path.join(
-                shards_directory,
-                f"shard_{shard_start:06d}_{shard_end:06d}",
-                f"condition_{condition_index:06d}.npz",
-            )
-            if not os.path.isfile(npz_path):
-                raise FileNotFoundError(npz_path)
+            npz_path = condition_paths[condition_index]
+            num_frames = frame_counts[condition_index]
             _validate_tracker_npz(
                 npz_path=npz_path,
                 expected_num_samples=samples_per_condition,
@@ -200,7 +303,7 @@ def build_small_multi_model_sharded_tracker_direct_npz_manifest(
                 {
                     "model_name": model_name,
                     "condition_index": condition_index,
-                    "condition_name": f"condition_{condition_index:06d}",
+                    "condition_name": condition_names[condition_index],
                     "condition_index_width": 6,
                     "npz_path": npz_path,
                     "fps": float(source_fps),
@@ -208,10 +311,12 @@ def build_small_multi_model_sharded_tracker_direct_npz_manifest(
                     "num_frames": num_frames,
                 }
             )
+            all_frame_counts.append(num_frames)
 
     assert reference_condition_count is not None
+    assert reference_condition_names is not None
     assert reference_samples_per_condition is not None
-    assert reference_num_frames is not None
+    unique_frame_counts = sorted(set(all_frame_counts))
     return {
         "format_version": 2,
         "format": SMALL_MULTI_MODEL_SHARDED_TRACKER_DIRECT_NPZ_MANIFEST_FORMAT,
@@ -222,15 +327,14 @@ def build_small_multi_model_sharded_tracker_direct_npz_manifest(
             for model_name in model_names
         },
         "model_names": model_names,
-        "condition_names": [
-            f"condition_{condition_index:06d}"
-            for condition_index in range(reference_condition_count)
-        ],
+        "condition_names": reference_condition_names,
         "model_count": len(model_names),
         "condition_count": reference_condition_count,
         "samples_per_condition": reference_samples_per_condition,
         "motion_count": len(condition_records) * reference_samples_per_condition,
-        "num_frames": reference_num_frames,
+        "num_frames": unique_frame_counts[0] if len(unique_frame_counts) == 1 else None,
+        "variable_num_frames": len(unique_frame_counts) > 1,
+        "frame_count_range": [min(all_frame_counts), max(all_frame_counts)],
         "source_fps": float(source_fps),
         "conditions": condition_records,
         "coordinate_convention": {
@@ -253,6 +357,12 @@ def build_small_multi_model_sharded_tracker_direct_npz_manifest(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset-root", required=True)
+    parser.add_argument(
+        "--model-name",
+        action="append",
+        dest="selected_model_names",
+        help="Select one model directory; repeat to select multiple models.",
+    )
     parser.add_argument("--source-fps", type=float, default=30.0)
     parser.add_argument("--output-manifest", required=True)
     return parser.parse_args()
@@ -263,6 +373,7 @@ def main() -> None:
     manifest = build_small_multi_model_sharded_tracker_direct_npz_manifest(
         dataset_root=args.dataset_root,
         source_fps=args.source_fps,
+        selected_model_names=args.selected_model_names,
     )
     output_manifest_path = os.path.abspath(args.output_manifest)
     save_physmodpo_direct_npz_motion_manifest(manifest, output_manifest_path)
