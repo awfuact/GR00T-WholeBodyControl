@@ -32,6 +32,8 @@ RUN_EVAL="${RUN_EVAL:-1}"
 OVERWRITE_EXISTING_MOTIONS="${OVERWRITE_EXISTING_MOTIONS:-0}"
 MAXIMUM_VALIDATION_SAMPLES_PER_FILE="${MAXIMUM_VALIDATION_SAMPLES_PER_FILE:-128}"
 MAXIMUM_VALIDATION_FRAMES_PER_FILE="${MAXIMUM_VALIDATION_FRAMES_PER_FILE:-32}"
+FULL_ROLLOUT_TRACKING_FAILURE_CONDITION="${FULL_ROLLOUT_TRACKING_FAILURE_CONDITION:-standardized_eval}"
+COMPUTE_BODY_METRICS="${COMPUTE_BODY_METRICS:-0}"
 
 export CUDA_VISIBLE_DEVICES="${CUDA_DEVICES}"
 export SONIC_ISOLATE_VISIBLE_DEVICE=1
@@ -67,6 +69,10 @@ if [[ "${RUN_EVAL}" == "1" ]]; then
     if [[ -n "${MOTION_DATASET_JOB_LIST}" ]]; then
         MOTION_DATASET_ARGUMENT=(++motion_dataset_job_list="${MOTION_DATASET_JOB_LIST}")
     fi
+    BODY_METRICS_ARGUMENT=()
+    if [[ "${COMPUTE_BODY_METRICS}" == "1" ]]; then
+        BODY_METRICS_ARGUMENT=(++callbacks.im_eval.compute_body_metrics=True)
+    fi
     "${ACCELERATE_BIN}" launch \
         --num_processes="${NUM_PROCESSES}" \
         --main_process_port="${MAIN_PROCESS_PORT}" \
@@ -78,6 +84,8 @@ if [[ "${RUN_EVAL}" == "1" ]]; then
         ++use_encoder=g1 \
         ++num_envs="${NUM_ENVS_PER_GPU}" \
         ++callbacks.im_eval.full_rollout_tracking=True \
+        ++callbacks.im_eval.full_rollout_tracking_failure_condition="${FULL_ROLLOUT_TRACKING_FAILURE_CONDITION}" \
+        "${BODY_METRICS_ARGUMENT[@]}" \
         "${MOTION_DATASET_ARGUMENT[@]}" \
         ++tracked_motion_output_dir="${TRACKED_MOTION_OUTPUT_DIR}" \
         "+manager_env/terminations=tracking/full_rollout" \

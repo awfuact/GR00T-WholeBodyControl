@@ -265,7 +265,12 @@ def build_physmodpo_motion_tracking_jobs(
     source_manifest_path = os.path.join(os.path.dirname(shards_root), "manifest.json")
     with open(source_manifest_path, encoding="utf-8") as source_manifest_file:
         source_manifest = json.load(source_manifest_file)
-    samples_per_condition = int(source_manifest["samples_per_condition"])
+    samples_per_condition_value = source_manifest.get(
+        "samples_per_condition", source_manifest.get("candidates_per_condition")
+    )
+    if samples_per_condition_value is None:
+        raise KeyError(f"Missing samples_per_condition in {source_manifest_path}")
+    samples_per_condition = int(samples_per_condition_value)
     for chunk_index in range(first_chunk_index, last_chunk_index_exclusive):
         condition_start = chunk_index * conditions_per_chunk
         condition_end = min(condition_start + conditions_per_chunk, total_conditions)

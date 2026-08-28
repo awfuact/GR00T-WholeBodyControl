@@ -167,11 +167,13 @@ class PhysMoDPODirectNpzMotionLibRobot(MotionLibRobot):
 
         selected_sample_offsets = np.asarray(sample_offsets, dtype=np.int64)  # (K,) int64 CPU
         if (
-            len(set(sample_offsets)) != len(sample_offsets)
-            or selected_sample_offsets.min() < 0
+            selected_sample_offsets.min() < 0
             or selected_sample_offsets.max() >= expected_num_samples
         ):
             raise ValueError(f"Invalid sample offsets for {npz_path}: {sample_offsets}")
+        # Stock MotionLib clamps out-of-range distributed slots to the final motion
+        # when the last shard does not fill every rank. Preserve those duplicates;
+        # metric gathering and tracked-motion export discard the padded slots.
         joint_pos = joint_pos_all[selected_sample_offsets]  # (K, T, 29) float32 CPU
         root_pos_w = root_pos_w_all[selected_sample_offsets]  # (K, T, 3) float32 CPU
         root_quat_w = root_quat_w_all[selected_sample_offsets]  # (K, T, 4) float32 CPU

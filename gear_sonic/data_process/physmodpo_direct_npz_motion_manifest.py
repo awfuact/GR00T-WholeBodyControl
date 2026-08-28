@@ -6,6 +6,9 @@ import json
 import os
 from typing import Any
 
+from gear_sonic.data_process.bedlam_sharded_normalized_x0_candidate_reader import (
+    BEDLAM_SHARDED_NORMALIZED_X0_MOTION_MANIFEST_FORMAT,
+)
 from gear_sonic.data_process.physmodpo_sharded_tracker_candidate_reader import (
     PHYSMODPO_SOURCE_FORMAT,
     read_physmodpo_sharded_tracker_candidate_files,
@@ -19,6 +22,7 @@ SMALL_MULTI_MODEL_SHARDED_TRACKER_DIRECT_NPZ_MANIFEST_FORMAT = (
 SUPPORTED_DIRECT_NPZ_MOTION_MANIFEST_FORMATS = {
     PHYSMODPO_DIRECT_NPZ_MANIFEST_FORMAT,
     SMALL_MULTI_MODEL_SHARDED_TRACKER_DIRECT_NPZ_MANIFEST_FORMAT,
+    BEDLAM_SHARDED_NORMALIZED_X0_MOTION_MANIFEST_FORMAT,
 }
 
 
@@ -52,11 +56,13 @@ def build_physmodpo_direct_npz_motion_manifest(
     samples_per_condition_values = {
         int(source_file["num_samples"]) for source_file in source_files
     }
-    num_frames_values = {int(source_file["num_frames"]) for source_file in source_files}
-    if len(samples_per_condition_values) != 1 or len(num_frames_values) != 1:
-        raise ValueError("PhysMoDPO condition metadata is not uniform")
+    num_frames_values = sorted(
+        {int(source_file["num_frames"]) for source_file in source_files}
+    )
+    if len(samples_per_condition_values) != 1:
+        raise ValueError("PhysMoDPO sample counts are not uniform")
     samples_per_condition = samples_per_condition_values.pop()
-    num_frames = num_frames_values.pop()
+    num_frames = num_frames_values[0] if len(num_frames_values) == 1 else None
 
     conditions = [
         {
@@ -83,6 +89,8 @@ def build_physmodpo_direct_npz_motion_manifest(
         "samples_per_condition": samples_per_condition,
         "motion_count": len(conditions) * samples_per_condition,
         "num_frames": num_frames,
+        "variable_num_frames": len(num_frames_values) > 1,
+        "frame_count_range": [num_frames_values[0], num_frames_values[-1]],
         "source_fps": float(source_fps),
         "conditions": conditions,
         "coordinate_convention": {
@@ -133,6 +141,19 @@ def slice_physmodpo_direct_npz_motion_manifest(
     sliced_manifest["motion_count"] = len(selected_conditions) * int(
         manifest["samples_per_condition"]
     )
+    selected_num_frames_values = sorted(
+        {int(condition["num_frames"]) for condition in selected_conditions}
+    )
+    sliced_manifest["num_frames"] = (
+        selected_num_frames_values[0]
+        if len(selected_num_frames_values) == 1
+        else None
+    )
+    sliced_manifest["variable_num_frames"] = len(selected_num_frames_values) > 1
+    sliced_manifest["frame_count_range"] = [
+        selected_num_frames_values[0],
+        selected_num_frames_values[-1],
+    ]
     sliced_manifest["conditions"] = selected_conditions
     return sliced_manifest
 
@@ -168,6 +189,15 @@ def is_direct_npz_motion_manifest(manifest: dict[str, Any]) -> bool:
     return manifest.get("format") in SUPPORTED_DIRECT_NPZ_MOTION_MANIFEST_FORMATS
 
 
+def is_bedlam_sharded_normalized_x0_motion_manifest(
+    manifest: dict[str, Any],
+) -> bool:
+    return (
+        manifest.get("format")
+        == BEDLAM_SHARDED_NORMALIZED_X0_MOTION_MANIFEST_FORMAT
+    )
+
+
 def expand_physmodpo_direct_npz_motion_records(
     manifest: dict[str, Any],
 ) -> tuple[list[str], list[dict[str, Any]]]:
@@ -188,19 +218,27 @@ def expand_physmodpo_direct_npz_motion_records(
                 f"condition_{condition_index:0{condition_index_width}d}__"
                 f"sample_{sample_offset:03d}"
             )
-            motion_records.append(
-                {
-                    "motion_key": motion_key,
-                    "model_name": condition["model_name"],
-                    "condition_index": condition_index,
-                    "condition_name": condition["condition_name"],
-                    "sample_offset": sample_offset,
-                    "source_sample_index": sample_offset,
-                    "num_frames": int(condition["num_frames"]),
-                    "fps": float(condition["fps"]),
-                    "source_npz": condition["npz_path"],
-                }
-            )
+            motion_record = {
+                "motion_key": motion_key,
+                "model_name": condition["model_name"],
+                "condition_index": condition_index,
+                "condition_name": condition["condition_name"],
+                "sample_offset": sample_offset,
+                "source_sample_index": sample_offset,
+                "num_frames": int(condition["num_frames"]),
+                "fps": float(condition["fps"]),
+            }
+            if is_bedlam_sharded_normalized_x0_motion_manifest(manifest):
+                motion_record["source_pt"] = condition["source_pt"]
+                motion_record["source_record_index"] = int(
+                    condition["source_record_index"]
+                )
+                motion_record["padded_num_frames"] = int(
+                    condition["padded_num_frames"]
+                )
+            else:
+                motion_record["source_npz"] = condition["npz_path"]
+            motion_records.append(motion_record)
     motion_records.sort(key=lambda record: record["motion_key"])
     motion_keys = [record["motion_key"] for record in motion_records]
     if len(motion_keys) != int(manifest["motion_count"]):

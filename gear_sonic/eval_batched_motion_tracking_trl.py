@@ -82,6 +82,7 @@ import gc
 import json
 import shutil
 import subprocess
+import traceback
 from typing import Any
 
 sys.path.append(os.getcwd())
@@ -99,6 +100,7 @@ import yaml
 from gear_sonic import train_agent_trl
 from gear_sonic.data_process.physmodpo_direct_npz_motion_manifest import (
     get_motion_keys_and_records_from_manifest,
+    is_bedlam_sharded_normalized_x0_motion_manifest,
     is_direct_npz_motion_manifest,
 )
 from gear_sonic.trl.utils import common as trl_utils_common
@@ -292,19 +294,31 @@ def _load_and_validate_motion_manifest(
         expected_condition_record_count = model_count * condition_count
         if len(conditions) != expected_condition_record_count:
             raise ValueError(
-                f"Expected {expected_condition_record_count} direct NPZ conditions, "
+                f"Expected {expected_condition_record_count} direct-source conditions, "
                 f"found {len(conditions)}"
             )
         if validate_motion_files:
-            missing_npz_paths = sorted(
-                condition["npz_path"]
-                for condition in conditions
-                if not os.path.isfile(condition["npz_path"])
+            source_path_key = (
+                "source_pt"
+                if is_bedlam_sharded_normalized_x0_motion_manifest(manifest)
+                else "npz_path"
             )
-            if missing_npz_paths:
+            missing_source_paths = sorted(
+                {
+                    condition[source_path_key]
+                    for condition in conditions
+                    if not os.path.isfile(condition[source_path_key])
+                }
+            )
+            if missing_source_paths:
                 raise FileNotFoundError(
-                    f"Direct NPZ manifest has missing source files: {missing_npz_paths[:10]}"
+                    "Direct-source manifest has missing files: "
+                    f"{missing_source_paths[:10]}"
                 )
+            if is_bedlam_sharded_normalized_x0_motion_manifest(manifest):
+                pred_stats_path = os.path.abspath(str(manifest["pred_stats_path"]))
+                if not os.path.isfile(pred_stats_path):
+                    raise FileNotFoundError(pred_stats_path)
     elif validate_motion_files:
         motion_lib_directory = os.path.abspath(str(manifest["motion_lib_dir"]))
         actual_motion_keys: list[str] = []
@@ -365,7 +379,13 @@ def _configure_batched_motion_tracking_eval(
         config.motion_dataset_manifest = manifest_path
         config.eval_output_dir = eval_output_directory
         config.tracked_motion_output_dir = tracked_motion_output_directory
-        config.use_direct_npz_motion_lib = is_direct_npz_motion_manifest(manifest)
+        config.use_bedlam_sharded_normalized_x0_motion_lib = (
+            is_bedlam_sharded_normalized_x0_motion_manifest(manifest)
+        )
+        config.use_direct_npz_motion_lib = (
+            is_direct_npz_motion_manifest(manifest)
+            and not config.use_bedlam_sharded_normalized_x0_motion_lib
+        )
         motion_lib_config = config.manager_env.commands.motion.motion_lib_cfg
         motion_lib_config.motion_file = motion_library_source_path
         motion_lib_config.smpl_motion_file = "zeros"
@@ -406,6 +426,8 @@ def _configure_batched_motion_tracking_eval(
         f"conditions={len(manifest['condition_names'])}, "
         f"max_coordinate_validation_error={maximum_fk_error_m}, "
         f"full_rollout_tracking={full_rollout_tracking}, "
+        "full_rollout_tracking_failure_condition="
+        f"{batched_motion_eval_callback.full_rollout_tracking_failure_condition}, "
         f"tracked_motion_output_dir={tracked_motion_output_directory}"
     )
     return manifest
@@ -470,6 +492,7 @@ def _write_motion_tracking_job_completion_marker(
     job: dict[str, Any],
     manifest: dict[str, Any],
     checkpoint_path: str,
+    full_rollout_tracking_failure_condition: str,
 ) -> None:
     metrics_path = os.path.join(job["eval_output_dir"], "metrics_eval.json")
     if not os.path.isfile(metrics_path):
@@ -484,6 +507,9 @@ def _write_motion_tracking_job_completion_marker(
         {
             "format_version": 1,
             "checkpoint": os.path.abspath(checkpoint_path),
+            "full_rollout_tracking_failure_condition": (
+                full_rollout_tracking_failure_condition
+            ),
             "motion_dataset_manifest": job["motion_dataset_manifest"],
             "motion_count": int(manifest["motion_count"]),
             "condition_count": int(manifest["model_count"])
@@ -697,8 +723,13 @@ def main(override_config: omegaconf.OmegaConf):
             args_cli.kit_args = base_kit_args + f" --/renderer/activeGpu={render_gpu_idx}"
 
         _lock_path = "/tmp/isaaclab_app_launcher.lock"  # noqa: S108
-        with filelock.FileLock(_lock_path):
+        app_launcher_lock = filelock.FileLock(_lock_path)
+        app_launcher_lock.acquire(timeout=600, poll_interval=1.0)
+        try:
             app_launcher = AppLauncher(args_cli)
+        except Exception:
+            app_launcher_lock.release()
+            raise
         simulation_app = app_launcher.app  # noqa: F841
 
     import torch
@@ -824,7 +855,16 @@ def main(override_config: omegaconf.OmegaConf):
                     if "motion_lib_cfg" in env_config.commands.motion:
                         env_config.commands.motion.motion_lib_cfg.filter_motion_keys = filter_keys
 
-    if config.get("use_direct_npz_motion_lib", False):
+    if config.get("use_bedlam_sharded_normalized_x0_motion_lib", False):
+        from gear_sonic.envs.manager_env.mdp import commands as manager_env_commands
+        from gear_sonic.utils.motion_lib.bedlam_sharded_normalized_x0_motion_lib_robot import (
+            BedlamShardedNormalizedX0MotionLibRobot,
+        )
+
+        manager_env_commands.motion_lib_robot.MotionLibRobot = (
+            BedlamShardedNormalizedX0MotionLibRobot
+        )
+    elif config.get("use_direct_npz_motion_lib", False):
         from gear_sonic.envs.manager_env.mdp import commands as manager_env_commands
         from gear_sonic.utils.motion_lib.physmodpo_direct_npz_motion_lib_robot import (
             PhysMoDPODirectNpzMotionLibRobot,
@@ -834,7 +874,11 @@ def main(override_config: omegaconf.OmegaConf):
             PhysMoDPODirectNpzMotionLibRobot
         )
 
-    env = train_agent_trl.create_manager_env(config, device, args_cli)
+    try:
+        env = train_agent_trl.create_manager_env(config, device, args_cli)
+    finally:
+        if simulator_type == "IsaacSim":
+            app_launcher_lock.release()
 
     module_dim_dict = getattr(config.algo.config, "module_dim", {})
     policy_backbone_kwargs = {}
@@ -1063,17 +1107,36 @@ def main(override_config: omegaconf.OmegaConf):
             config,
             motion_tracking_job,
         )
-        callback.run_batched_motion_tracking_evaluation(
-            args=args,
-            env=env,
-            model=model,
-            accelerator=accelerator,
-        )
+        try:
+            callback.run_batched_motion_tracking_evaluation(
+                args=args,
+                env=env,
+                model=model,
+                accelerator=accelerator,
+            )
+        except Exception:  # noqa: BLE001
+            job_output_directory = os.path.dirname(
+                os.path.abspath(motion_tracking_job["eval_output_dir"])
+            )
+            os.makedirs(job_output_directory, exist_ok=True)
+            error_log_path = os.path.join(
+                job_output_directory,
+                f"motion_tracking_error_rank_{accelerator.process_index:02d}.log",
+            )
+            with open(error_log_path, "a", encoding="utf-8", buffering=1) as error_log:
+                error_log.write(
+                    f"job_index={job_index}\n"
+                    f"motion_dataset_manifest="
+                    f"{motion_tracking_job['motion_dataset_manifest']}\n"
+                    f"{traceback.format_exc()}\n"
+                )
+            raise
         if accelerator.is_main_process:
             _write_motion_tracking_job_completion_marker(
                 motion_tracking_job,
                 motion_tracking_manifest,
                 checkpoint_path,
+                callback.full_rollout_tracking_failure_condition,
             )
         accelerator.wait_for_everyone()
         is_last_motion_tracking_job = job_index == len(motion_tracking_jobs) - 1

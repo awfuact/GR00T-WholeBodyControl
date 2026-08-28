@@ -14,6 +14,53 @@ from isaaclab.utils.math import quat_error_magnitude
 from gear_sonic.trl.utils import torch_transform
 
 
+STANDARDIZED_EVAL_FULL_ROLLOUT_FAILURE_CONDITION = "standardized_eval"
+SONIC_RELEASE_ORIGINAL_FULL_ROLLOUT_FAILURE_CONDITION = "sonic_release_original"
+SUPPORTED_FULL_ROLLOUT_TRACKING_FAILURE_CONDITIONS = {
+    STANDARDIZED_EVAL_FULL_ROLLOUT_FAILURE_CONDITION,
+    SONIC_RELEASE_ORIGINAL_FULL_ROLLOUT_FAILURE_CONDITION,
+}
+
+SONIC_RELEASE_ORIGINAL_ANCHOR_HEIGHT_THRESHOLD_M = 0.15
+SONIC_RELEASE_ORIGINAL_LOW_REFERENCE_ROOT_HEIGHT_M = 0.5
+SONIC_RELEASE_ORIGINAL_LOW_MOTION_HEIGHT_THRESHOLD_M = 0.75
+SONIC_RELEASE_ORIGINAL_ANCHOR_ORIENTATION_SQUARED_THRESHOLD = 0.2
+SONIC_RELEASE_ORIGINAL_END_EFFECTOR_HEIGHT_THRESHOLD_M = 0.15
+SONIC_RELEASE_ORIGINAL_FOOT_POSITION_THRESHOLD_M = 0.2
+
+FULL_ROLLOUT_END_EFFECTOR_BODY_NAMES = (
+    "left_ankle_roll_link",
+    "right_ankle_roll_link",
+    "left_wrist_yaw_link",
+    "right_wrist_yaw_link",
+)
+FULL_ROLLOUT_FOOT_BODY_NAMES = (
+    "left_ankle_roll_link",
+    "right_ankle_roll_link",
+)
+
+
+def convert_nested_metrics_to_json_serializable(value):
+    """Convert NumPy and PyTorch metric containers to Python JSON value types."""
+    if isinstance(value, dict):
+        return {
+            str(key): convert_nested_metrics_to_json_serializable(nested_value)
+            for key, nested_value in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            convert_nested_metrics_to_json_serializable(nested_value)
+            for nested_value in value
+        ]
+    if isinstance(value, np.ndarray):
+        return convert_nested_metrics_to_json_serializable(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    if torch.is_tensor(value):
+        return convert_nested_metrics_to_json_serializable(value.detach().cpu().tolist())
+    return value
+
+
 def create_html_table(metrics_dict):
     """
     Create a sortable HTML table for metrics logging using DataTables.
@@ -118,9 +165,11 @@ class ImEvalCallback(TrainerCallback):
         output_dir=None,
         log_keys=None,
         full_rollout_tracking=False,
+        full_rollout_tracking_failure_condition="standardized_eval",
         full_rollout_anchor_height_threshold_m=0.25,
         full_rollout_anchor_orientation_squared_threshold=1.0,
         full_rollout_end_effector_height_threshold_m=0.25,
+        skip_body_metrics=False,
     ):
         super().__init__()
         self.eval_frequency = eval_frequency
@@ -132,6 +181,18 @@ class ImEvalCallback(TrainerCallback):
         self.log_keys = log_keys
         self._has_object = False
         self.full_rollout_tracking = full_rollout_tracking
+        if (
+            full_rollout_tracking_failure_condition
+            not in SUPPORTED_FULL_ROLLOUT_TRACKING_FAILURE_CONDITIONS
+        ):
+            raise ValueError(
+                "Unsupported full_rollout_tracking_failure_condition="
+                f"{full_rollout_tracking_failure_condition!r}; expected one of "
+                f"{sorted(SUPPORTED_FULL_ROLLOUT_TRACKING_FAILURE_CONDITIONS)}"
+            )
+        self.full_rollout_tracking_failure_condition = (
+            full_rollout_tracking_failure_condition
+        )
         self.full_rollout_anchor_height_threshold_m = full_rollout_anchor_height_threshold_m
         self.full_rollout_anchor_orientation_squared_threshold = (
             full_rollout_anchor_orientation_squared_threshold
@@ -139,6 +200,7 @@ class ImEvalCallback(TrainerCallback):
         self.full_rollout_end_effector_height_threshold_m = (
             full_rollout_end_effector_height_threshold_m
         )
+        self.skip_body_metrics = bool(skip_body_metrics)
 
     def on_step_end(self, args, state, control, **kwargs):
 
@@ -153,26 +215,25 @@ class ImEvalCallback(TrainerCallback):
             metrics_eval = self.evaluate_policy()
 
     def save_metrics_eval(self, metrics_eval):
-        metrics_json = {}
-        for k, v in metrics_eval.items():
-            if k in ["eval/all_metrics_dict", "eval/failed_metrics_dict"]:
-                metrics_json[k] = {}
-                for kk, vv in v.items():
-                    if isinstance(vv, np.ndarray):
-                        metrics_json[k][kk] = vv.tolist()
-                    else:
-                        metrics_json[k][kk] = vv
-            elif isinstance(v, np.ndarray):
-                metrics_json[k] = v.tolist()
-            else:
-                metrics_json[k] = v
+        metrics_json = convert_nested_metrics_to_json_serializable(metrics_eval)
+
+        metrics_json["full_rollout_tracking"] = bool(self.full_rollout_tracking)
+        metrics_json["full_rollout_tracking_failure_condition"] = (
+            self.full_rollout_tracking_failure_condition
+        )
+        metrics_json["body_metrics_skipped"] = self.skip_body_metrics
 
         os.makedirs(self.output_dir, exist_ok=True)
-        with open(os.path.join(self.output_dir, "metrics_eval.json"), "w") as f:
-            print(f"Saving metrics_eval to {os.path.join(self.output_dir, 'metrics_eval.json')}")
+        metrics_output_path = os.path.join(self.output_dir, "metrics_eval.json")
+        temporary_metrics_output_path = metrics_output_path + ".tmp"
+        with open(temporary_metrics_output_path, "w") as f:
+            print(f"Saving metrics_eval to {metrics_output_path}")
             if self.log_keys is not None:
-                metrics_json["log_keys"] = self.log_keys
+                metrics_json["log_keys"] = convert_nested_metrics_to_json_serializable(
+                    self.log_keys
+                )
             json.dump(metrics_json, f, indent=4)
+        os.replace(temporary_metrics_output_path, metrics_output_path)
 
     @torch.no_grad()
     def evaluate_policy(self):
@@ -375,7 +436,7 @@ class ImEvalCallback(TrainerCallback):
             pass
 
     def _compute_full_rollout_tracking_failure(self) -> torch.Tensor:
-        """Evaluate the standard tracking thresholds without terminating the simulation."""
+        """Evaluate the selected failure condition without terminating the simulation."""
         command = self.env.motion_command
         anchor_height_error = (
             command.anchor_pos_w[:, 2] - command.robot_anchor_pos_w[:, 2]
@@ -385,29 +446,49 @@ class ImEvalCallback(TrainerCallback):
             command.robot_anchor_quat_w,
         )  # (num_envs,) float32 cuda, radians
 
-        end_effector_body_names = {
-            "left_ankle_roll_link",
-            "right_ankle_roll_link",
-            "left_wrist_yaw_link",
-            "right_wrist_yaw_link",
-        }
         end_effector_body_indices = [
             body_index
             for body_index, body_name in enumerate(command.cfg.body_names)
-            if body_name in end_effector_body_names
+            if body_name in FULL_ROLLOUT_END_EFFECTOR_BODY_NAMES
         ]
-        if len(end_effector_body_indices) != len(end_effector_body_names):
+        if len(end_effector_body_indices) != len(FULL_ROLLOUT_END_EFFECTOR_BODY_NAMES):
             found_body_names = {
                 command.cfg.body_names[body_index]
                 for body_index in end_effector_body_indices
             }
-            missing_body_names = sorted(end_effector_body_names - found_body_names)
+            missing_body_names = sorted(
+                set(FULL_ROLLOUT_END_EFFECTOR_BODY_NAMES) - found_body_names
+            )
             raise ValueError(f"Missing full-rollout end-effector bodies: {missing_body_names}")
         end_effector_height_error = (
             command.body_pos_relative_w[:, end_effector_body_indices, 2]
             - command.robot_body_pos_w[:, end_effector_body_indices, 2]
         ).abs()  # (num_envs, 4) float32 cuda, meters
 
+        if (
+            self.full_rollout_tracking_failure_condition
+            == SONIC_RELEASE_ORIGINAL_FULL_ROLLOUT_FAILURE_CONDITION
+        ):
+            return self._compute_sonic_release_original_full_rollout_tracking_failure(
+                anchor_height_error=anchor_height_error,
+                anchor_orientation_error=anchor_orientation_error,
+                end_effector_body_indices=end_effector_body_indices,
+                end_effector_height_error=end_effector_height_error,
+            )
+
+        return self._compute_standardized_eval_full_rollout_tracking_failure(
+            anchor_height_error=anchor_height_error,
+            anchor_orientation_error=anchor_orientation_error,
+            end_effector_height_error=end_effector_height_error,
+        )
+
+    def _compute_standardized_eval_full_rollout_tracking_failure(
+        self,
+        anchor_height_error: torch.Tensor,
+        anchor_orientation_error: torch.Tensor,
+        end_effector_height_error: torch.Tensor,
+    ) -> torch.Tensor:
+        """Evaluate the standardized thresholds used for cross-checkpoint comparison."""
         exceeded_anchor_height = anchor_height_error.gt(
             self.full_rollout_anchor_height_threshold_m
         )
@@ -420,6 +501,70 @@ class ImEvalCallback(TrainerCallback):
         return torch.logical_or(
             torch.logical_or(exceeded_anchor_height, exceeded_anchor_orientation),
             exceeded_end_effector_height,
+        )  # (num_envs,) bool cuda
+
+    def _compute_sonic_release_original_full_rollout_tracking_failure(
+        self,
+        anchor_height_error: torch.Tensor,
+        anchor_orientation_error: torch.Tensor,
+        end_effector_body_indices: list[int],
+        end_effector_height_error: torch.Tensor,
+    ) -> torch.Tensor:
+        """Reproduce the failure terms paired with ``sonic_release/last.pt``."""
+        command = self.env.motion_command
+        reference_root_is_low = (
+            command.running_ref_root_height
+            < SONIC_RELEASE_ORIGINAL_LOW_REFERENCE_ROOT_HEIGHT_M
+        )  # (num_envs,) bool cuda
+
+        anchor_height_threshold = torch.full_like(
+            anchor_height_error,
+            SONIC_RELEASE_ORIGINAL_ANCHOR_HEIGHT_THRESHOLD_M,
+        )  # (num_envs,) float32 cuda, meters
+        anchor_height_threshold[reference_root_is_low] = (
+            SONIC_RELEASE_ORIGINAL_LOW_MOTION_HEIGHT_THRESHOLD_M
+        )
+        end_effector_height_threshold = torch.full_like(
+            end_effector_height_error,
+            SONIC_RELEASE_ORIGINAL_END_EFFECTOR_HEIGHT_THRESHOLD_M,
+        )  # (num_envs, 4) float32 cuda, meters
+        end_effector_height_threshold[reference_root_is_low] = (
+            SONIC_RELEASE_ORIGINAL_LOW_MOTION_HEIGHT_THRESHOLD_M
+        )
+
+        foot_body_indices = [
+            body_index
+            for body_index in end_effector_body_indices
+            if command.cfg.body_names[body_index] in FULL_ROLLOUT_FOOT_BODY_NAMES
+        ]
+        if len(foot_body_indices) != len(FULL_ROLLOUT_FOOT_BODY_NAMES):
+            found_foot_body_names = {
+                command.cfg.body_names[body_index] for body_index in foot_body_indices
+            }
+            missing_foot_body_names = sorted(
+                set(FULL_ROLLOUT_FOOT_BODY_NAMES) - found_foot_body_names
+            )
+            raise ValueError(
+                f"Missing original SONIC full-rollout foot bodies: {missing_foot_body_names}"
+            )
+        foot_position_error = (
+            command.body_pos_relative_w[:, foot_body_indices]
+            - command.robot_body_pos_w[:, foot_body_indices]
+        ).norm(dim=-1)  # (num_envs, 2) float32 cuda, meters
+
+        exceeded_anchor_height = anchor_height_error.gt(anchor_height_threshold)
+        exceeded_anchor_orientation = anchor_orientation_error.square().gt(
+            SONIC_RELEASE_ORIGINAL_ANCHOR_ORIENTATION_SQUARED_THRESHOLD
+        )
+        exceeded_end_effector_height = end_effector_height_error.gt(
+            end_effector_height_threshold
+        ).any(dim=-1)
+        exceeded_foot_position = foot_position_error.gt(
+            SONIC_RELEASE_ORIGINAL_FOOT_POSITION_THRESHOLD_M
+        ).any(dim=-1)
+        return torch.logical_or(
+            torch.logical_or(exceeded_anchor_height, exceeded_anchor_orientation),
+            torch.logical_or(exceeded_end_effector_height, exceeded_foot_position),
         )  # (num_envs,) bool cuda
 
     def env_step(self, actor_state):
@@ -736,33 +881,45 @@ class ImEvalCallback(TrainerCallback):
                     g[:, other_upper_bodies_indices, :] for g in self.gt_pos_all
                 ]
 
-                # Lazy import to avoid cffi version conflict with IsaacSim
-                from smpl_sim.smpllib.smpl_eval import compute_metrics_lite
+                if self.skip_body_metrics:
+                    metrics_all = {}
+                else:
+                    # Lazy import to avoid cffi version conflict with IsaacSim
+                    from smpl_sim.smpllib.smpl_eval import compute_metrics_lite
 
-                metrics_all = compute_metrics_lite(
-                    self.pred_pos_all, self.gt_pos_all, concatenate=False
-                )  # list of length N_env
-                metrics_legs = compute_metrics_lite(pred_pos_legs, gt_pos_legs, concatenate=False)
-                metrics_vr_3points = compute_metrics_lite(
-                    pred_pos_vr_3points, gt_pos_vr_3points, concatenate=False
-                )
-                metrics_other_upper_bodies = compute_metrics_lite(
-                    pred_pos_other_upper_bodies, gt_pos_other_upper_bodies, concatenate=False
-                )
-                metrics_foot = compute_metrics_lite(pred_pos_foot, gt_pos_foot, concatenate=False)
+                    metrics_all = compute_metrics_lite(
+                        self.pred_pos_all, self.gt_pos_all, concatenate=False
+                    )  # list of length N_env
+                    metrics_legs = compute_metrics_lite(
+                        pred_pos_legs, gt_pos_legs, concatenate=False
+                    )
+                    metrics_vr_3points = compute_metrics_lite(
+                        pred_pos_vr_3points, gt_pos_vr_3points, concatenate=False
+                    )
+                    metrics_other_upper_bodies = compute_metrics_lite(
+                        pred_pos_other_upper_bodies,
+                        gt_pos_other_upper_bodies,
+                        concatenate=False,
+                    )
+                    metrics_foot = compute_metrics_lite(
+                        pred_pos_foot, gt_pos_foot, concatenate=False
+                    )
 
-                # Rename keys for subset metrics
-                metrics_legs = {f"{k}_legs": v for k, v in metrics_legs.items()}
-                metrics_vr_3points = {f"{k}_vr_3points": v for k, v in metrics_vr_3points.items()}
-                metrics_other_upper_bodies = {
-                    f"{k}_other_upper_bodies": v for k, v in metrics_other_upper_bodies.items()
-                }
-                metrics_foot = {f"{k}_foot": v for k, v in metrics_foot.items()}
+                    # Rename keys for subset metrics
+                    metrics_legs = {f"{k}_legs": v for k, v in metrics_legs.items()}
+                    metrics_vr_3points = {
+                        f"{k}_vr_3points": v for k, v in metrics_vr_3points.items()
+                    }
+                    metrics_other_upper_bodies = {
+                        f"{k}_other_upper_bodies": v
+                        for k, v in metrics_other_upper_bodies.items()
+                    }
+                    metrics_foot = {f"{k}_foot": v for k, v in metrics_foot.items()}
 
-                metrics_all.update(metrics_legs)
-                metrics_all.update(metrics_vr_3points)
-                metrics_all.update(metrics_other_upper_bodies)
-                metrics_all.update(metrics_foot)
+                    metrics_all.update(metrics_legs)
+                    metrics_all.update(metrics_vr_3points)
+                    metrics_all.update(metrics_other_upper_bodies)
+                    metrics_all.update(metrics_foot)
                 if len(self.root_xy_error_all) > 0:
                     metrics_all.update(
                         {

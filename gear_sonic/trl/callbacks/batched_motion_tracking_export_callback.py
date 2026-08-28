@@ -29,10 +29,10 @@ EXPORTED_TRACKED_MOTION_FIELD_NAMES = (*TRACKED_MOTION_TRAJECTORY_FIELD_NAMES, "
 
 
 class BatchedMotionTrackingExportCallback(ImEvalCallback):
-    """Run the standard imitation evaluation and export tracked G1 states at 30 Hz.
+    """Run full tracking rollout and export tracked G1 states at 30 Hz.
 
-    The SONIC callback remains unchanged. This dataset-specific subclass only hooks
-    state collection around its rollout and delegates all metric computation to the parent.
+    This export-only callback skips body-error metrics and sanitizes numerically invalid
+    tracked samples so one unstable simulation cannot discard the rest of a large job.
     """
 
     def __init__(
@@ -40,8 +40,10 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
         motion_dataset_manifest_path: str,
         tracked_motion_output_dir: str,
         tracked_motion_target_fps: float = 30.0,
+        compute_body_metrics: bool = False,
         **im_eval_callback_arguments: Any,
     ) -> None:
+        im_eval_callback_arguments["skip_body_metrics"] = not bool(compute_body_metrics)
         super().__init__(**im_eval_callback_arguments)
         self.motion_dataset_manifest_path = os.path.abspath(motion_dataset_manifest_path)
         self.tracked_motion_output_dir = os.path.abspath(tracked_motion_output_dir)
@@ -85,6 +87,7 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
                     f"{sorted_sample_offsets}"
                 )
         self.tracked_motion_export_error_log_path = ""
+        self.tracked_motion_sanitization_log_path = ""
 
     def run_batched_motion_tracking_evaluation(
         self,
@@ -115,12 +118,49 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
             # SONIC's clear_rollout() unconditionally deletes this attribute. The
             # inference path does not recreate it before a second evaluation job.
             self.model.policy.distribution = None
+        if getattr(self.model.policy, "has_aux_loss", False):
+            # Older SONIC actors also delete these training-only attributes after
+            # every rollout, while deterministic inference never recreates them.
+            if not hasattr(self.model.policy, "aux_losses"):
+                self.model.policy.aux_losses = None
+            if not hasattr(self.model.policy, "aux_loss_coef"):
+                self.model.policy.aux_loss_coef = None
         return self.evaluate_policy()
 
     def save_metrics_eval(self, metrics_eval: dict[str, Any]) -> None:
-        """Write the shared gathered metrics JSON once in distributed evaluation."""
+        """Write metrics when possible without allowing them to block motion export."""
         if self.accelerator.is_main_process:
-            super().save_metrics_eval(metrics_eval)
+            try:
+                super().save_metrics_eval(metrics_eval)
+            except Exception:  # noqa: BLE001
+                os.makedirs(self.output_dir, exist_ok=True)
+                metrics_error_log_path = os.path.join(
+                    self.output_dir, "metrics_eval_errors.log"
+                )
+                with open(metrics_error_log_path, "a", encoding="utf-8") as error_log:
+                    error_log.write(traceback.format_exc())
+                    error_log.write("\n")
+                    error_log.flush()
+
+                metrics_output_path = os.path.join(self.output_dir, "metrics_eval.json")
+                temporary_metrics_output_path = metrics_output_path + ".tmp"
+                fallback_metrics = {
+                    "body_metrics_skipped": True,
+                    "metrics_write_failed": True,
+                    "full_rollout_tracking": bool(self.full_rollout_tracking),
+                    "full_rollout_tracking_failure_condition": (
+                        self.full_rollout_tracking_failure_condition
+                    ),
+                }
+                with open(
+                    temporary_metrics_output_path, "w", encoding="utf-8"
+                ) as metrics_file:
+                    json.dump(fallback_metrics, metrics_file, indent=4)
+                os.replace(temporary_metrics_output_path, metrics_output_path)
+                print(
+                    "Metric serialization failed after tracked motions were exported; "
+                    f"wrote fallback metrics and logged the traceback to {metrics_error_log_path}"
+                )
         self.accelerator.wait_for_everyone()
 
     def _pre_evaluate_policy(self, reset_env: bool = True) -> None:
@@ -137,8 +177,11 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
             self.tracked_motion_output_dir,
             f"tracking_motion_export_errors_rank_{process_index:03d}.log",
         )
-        with open(self.tracked_motion_export_error_log_path, "w", encoding="utf-8"):
-            pass
+        self.tracked_motion_sanitization_log_path = os.path.join(
+            self.tracked_motion_output_dir,
+            f"tracking_motion_sanitized_samples_rank_{process_index:03d}.log",
+        )
+        # Create diagnostic logs lazily only when a failure or sanitized sample occurs.
 
         self._current_export_batch_has_initial_state = False
         self._current_export_batch_valid_environment_count = 0
@@ -154,6 +197,7 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
         ] = {}
         self._exported_condition_identities: set[tuple[str, int, str]] = set()
         self._tracked_motion_export_failures: list[str] = []
+        self._sanitized_motion_count = 0
         self._clamped_condition_endpoint_count = 0
 
     def _pre_eval_env_step(self, actor_state: dict) -> dict:
@@ -466,6 +510,36 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
             dim=1,
         )
 
+        source_segment_fields = {
+            "joint_pos": joint_pos,
+            "root_pos_w": root_pos_w,
+            "root_quat_w": root_quat_w,
+            "body_pos_w": body_pos_w,
+        }
+        # (S_segment,) bool CPU; any invalid frame invalidates the complete motion sample.
+        invalid_source_sample_mask = torch.zeros(
+            len(segment_sample_offsets), dtype=torch.bool
+        )
+        for source_field in source_segment_fields.values():
+            invalid_source_sample_mask |= ~torch.isfinite(source_field).reshape(
+                source_field.shape[0], -1
+            ).all(dim=1)
+        root_quaternion_norms = torch.linalg.vector_norm(root_quat_w, dim=-1)
+        invalid_source_sample_mask |= (
+            ~torch.isfinite(root_quaternion_norms).all(dim=1)
+            | (
+                root_quaternion_norms
+                <= torch.finfo(root_quat_w.dtype).eps
+            ).any(dim=1)
+        )
+        if bool(invalid_source_sample_mask.any()):
+            # SLERP requires valid source quaternions. These temporary safe values are
+            # overwritten with all-zero exported trajectories after resampling.
+            for source_field in source_segment_fields.values():
+                source_field[invalid_source_sample_mask] = 0.0
+            root_quat_w[invalid_source_sample_mask, :, 0] = 1.0
+            segment_is_success[invalid_source_sample_mask] = False
+
         # (T_source,) float64 CPU, seconds; the initial state is at t=0
         source_timestamps_seconds = (
             torch.arange(valid_source_frame_count, dtype=torch.float64) / source_tracking_fps
@@ -498,6 +572,46 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
             target_timestamps_seconds=target_timestamps_seconds,
             time_dimension=1,
         )
+        # (S_segment,) bool CPU
+        invalid_resampled_sample_mask = torch.zeros(
+            len(segment_sample_offsets), dtype=torch.bool
+        )
+        for resampled_field in resampled_segment_fields.values():
+            invalid_resampled_sample_mask |= ~torch.isfinite(resampled_field).reshape(
+                resampled_field.shape[0], -1
+            ).all(dim=1)
+        sanitized_sample_mask = torch.logical_or(
+            invalid_source_sample_mask,
+            invalid_resampled_sample_mask,
+        )  # (S_segment,) bool CPU
+        if bool(sanitized_sample_mask.any()):
+            for resampled_field in resampled_segment_fields.values():
+                resampled_field[sanitized_sample_mask] = 0.0
+            segment_is_success[sanitized_sample_mask] = False
+            sanitized_sample_offsets = [
+                sample_offset
+                for sample_offset, should_sanitize in zip(
+                    segment_sample_offsets,
+                    sanitized_sample_mask.tolist(),
+                    strict=True,
+                )
+                if should_sanitize
+            ]
+            self._sanitized_motion_count += len(sanitized_sample_offsets)
+            condition_label = "/".join(
+                [condition_identity[0], f"condition_{condition_identity[1]:03d}"]
+            )
+            with open(
+                self.tracked_motion_sanitization_log_path,
+                "a",
+                encoding="utf-8",
+                buffering=1,
+            ) as sanitization_log:
+                sanitization_log.write(
+                    f"SANITIZED {condition_label} sample_offsets="
+                    f"{sanitized_sample_offsets}\n"
+                )
+                sanitization_log.flush()
         self._accumulate_resampled_condition_segment(
             condition_identity=condition_identity,
             segment_sample_offsets=segment_sample_offsets,
@@ -624,19 +738,20 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
         }
 
     def _validate_completed_tracking_motion_export(self) -> None:
-        # (4,) int64 cuda, local rank export summary
+        # (5,) int64 cuda, local rank export summary
         local_export_summary = torch.tensor(
             [
                 len(self._exported_condition_identities),
                 len(self._tracked_motion_export_failures),
                 len(self._pending_condition_segments),
                 self._clamped_condition_endpoint_count,
+                self._sanitized_motion_count,
             ],
             dtype=torch.long,
             device=self.env.device,
         )
-        # (world_size, 4) int64 cuda, every rank's export summary
-        gathered_export_summaries = self.accelerator.gather(local_export_summary).reshape(-1, 4)
+        # (world_size, 5) int64 cuda, every rank's export summary
+        gathered_export_summaries = self.accelerator.gather(local_export_summary).reshape(-1, 5)
         global_export_summary = gathered_export_summaries.sum(dim=0).cpu()
         self.accelerator.wait_for_everyone()
 
@@ -644,6 +759,7 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
         export_failure_count = int(global_export_summary[1].item())
         incomplete_condition_count = int(global_export_summary[2].item())
         endpoint_clamp_count = int(global_export_summary[3].item())
+        sanitized_motion_count = int(global_export_summary[4].item())
         if export_failure_count > 0 or incomplete_condition_count > 0:
             raise RuntimeError(
                 f"Distributed export has {export_failure_count} failed and "
@@ -694,6 +810,7 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
                 f"conditions={self.expected_condition_count}, "
                 f"target_fps={self.tracked_motion_target_fps:g}, "
                 f"endpoint_clamps={endpoint_clamp_count}, "
+                f"sanitized_motions={sanitized_motion_count}, "
                 f"world_size={self.accelerator.num_processes}, "
                 f"output_dir={self.tracked_motion_output_dir}",
                 flush=True,
@@ -709,6 +826,23 @@ class BatchedMotionTrackingExportCallback(ImEvalCallback):
                     raise ValueError(
                         f"Export {output_path} contains unexpected keys: {saved_motion.files}"
                     )
+                for field_name in TRACKED_MOTION_TRAJECTORY_FIELD_NAMES:
+                    trajectory = saved_motion[field_name]
+                    if trajectory.shape[0] != self.expected_samples_per_condition:
+                        raise ValueError(
+                            f"Export {output_path} has {field_name} sample count "
+                            f"{trajectory.shape[0]}; expected "
+                            f"{self.expected_samples_per_condition}"
+                        )
+                    if trajectory.dtype != np.float32:
+                        raise TypeError(
+                            f"Export {output_path} has {field_name} dtype "
+                            f"{trajectory.dtype}; expected float32"
+                        )
+                    if not np.isfinite(trajectory).all():
+                        raise ValueError(
+                            f"Export {output_path} contains non-finite {field_name}"
+                        )
                 is_success = saved_motion["is_success"]  # (S_condition,) bool CPU
                 if is_success.shape != (self.expected_samples_per_condition,):
                     raise ValueError(
